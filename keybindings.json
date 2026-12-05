@@ -1124,6 +1124,12 @@
 		"when": "terminalFocus && panelFocus && !terminalEditorFocus"
 	},
 	{
+		"key": "cmd+k cmd+z",
+		"command": "extension.toggleTerminalPanelZoom",
+		"when": "terminalFocus && panelFocus && !terminalEditorFocus && !panelMaximized && terminalSplitPaneActive && panelPosition =~ /^(bottom|top)$/ && panelAlignment == center",
+		"args": { "widenSplit": true }
+	},
+	{
 		"key": "shift+cmd+[",
 		"command": "workbench.action.terminal.resizePaneLeft",
 		"when": "terminalFocus"
