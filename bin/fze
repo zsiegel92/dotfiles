@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+# Fuzzy file explorer for the working tree or a Git ref.
+
+import argparse
+import base64
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", str(repo), *args])
+
+
+def git_root(path):
+    result = subprocess.run(
+        ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    return Path(os.fsdecode(result.stdout.rstrip(b"\n"))) if result.returncode == 0 else None
+
+
+def tree_entries(repo, ref):
+    entries = {}
+    for record in git(repo, "ls-tree", "-r", "-t", "-z", ref).split(b"\0"):
+        if record:
+            metadata, name = record.split(b"\t", 1)
+            kind = metadata.split()[1]
+            if kind in (b"tree", b"blob"):
+                entries[repo / os.fsdecode(name)] = kind == b"tree"
+    return entries
+
+
+def working_entries(directory, recursive):
+    entries = {}
+    try:
+        with os.scandir(directory) as children:
+            for child in children:
+                if child.name == ".git":
+                    continue
+                path = Path(child.path)
+                is_dir = child.is_dir(follow_symlinks=False)
+                entries[path] = is_dir
+                if recursive and is_dir:
+                    entries.update(working_entries(path, True))
+    except OSError:
+        pass
+    return entries
+
+
+def history_dates(repo, ref, added):
+    args = ["log", "--format=%x00%ct", "--name-only", "-z", "--no-renames"]
+    if added:
+        args.append("--diff-filter=A")
+    dates = {}
+    timestamp = 0
+    first_path = False
+    records = iter(git(repo, *args, ref, "--").split(b"\0"))
+    for record in records:
+        if not record:
+            value = next(records, b"")
+            if not value:
+                break
+            timestamp = int(value)
+            first_path = True
+            continue
+        if first_path:
+            record = record.removeprefix(b"\n")
+            first_path = False
+        path = repo / os.fsdecode(record)
+        dates.setdefault(path, timestamp)
+        for parent in path.parents:
+            if parent == repo:
+                break
+            if added:
+                dates[parent] = min(dates.get(parent, timestamp), timestamp)
+            else:
+                dates.setdefault(parent, timestamp)
+    return dates
+
+
+def encode_path(path):
+    return base64.urlsafe_b64encode(os.fsencode(path)).decode("ascii")
+
+
+def decode_path(value):
+    return Path(os.fsdecode(base64.urlsafe_b64decode(value)))
+
+
+def display_path(path):
+    return "".join(char if char.isprintable() else ascii(char)[1:-1] for char in str(path))
+
+
+def preview(path, is_dir, repo, ref):
+    if is_dir:
+        if ref:
+            tree = ref if path == repo else f"{ref}:{path.relative_to(repo)}"
+            content = git(repo, "ls-tree", "--name-only", "-z", tree)
+            for name in content.split(b"\0"):
+                if name:
+                    print(display_path(os.fsdecode(name)))
+        else:
+            for child, directory in sorted(working_entries(path, False).items()):
+                print(display_path(child.name) + ("/" if directory else ""))
+        return
+    bat = shutil.which("bat")
+    args = [bat, "--color=always", "--style=numbers", "--paging=never", "--wrap=character"] if bat else ["cat", "-n"]
+    if bat and os.environ.get("FZF_PREVIEW_COLUMNS"):
+        args.append("--terminal-width=" + os.environ["FZF_PREVIEW_COLUMNS"])
+    if ref:
+        content = git(repo, "show", f"{ref}:{path.relative_to(repo)}")
+        if bat:
+            args += ["--file-name", path.name]
+        subprocess.run(args, input=content)
+    else:
+        subprocess.run([*args, "--", str(path)])
+
+
+def open_file(path, repo, ref, ref_label):
+    if ref:
+        safe_ref = ref_label.replace("/", "_")
+        target = Path("/tmp") / f"__fze_{safe_ref}__{path.name}"
+        content = git(repo, "show", f"{ref}:{path.relative_to(repo)}")
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+            stream.write(content)
+        os.replace(stream.name, target)
+        path = target
+    subprocess.run(["code", str(path)], stdout=sys.stderr)
+
+
+def explore(args):
+    cwd = Path.cwd()
+    root = Path(args.root).resolve() if args.root else git_root(cwd) or cwd
+    repo = git_root(root) or git_root(cwd)
+    ref = None
+    if args.ref:
+        if repo is None or not root.is_relative_to(repo):
+            raise ValueError("--ref requires a root inside a Git repository")
+        # Keep a commit for history queries as well as tree operations.
+        ref = os.fsdecode(git(repo, "rev-parse", "--verify", "--end-of-options", args.ref + "^{commit}").strip())
+        tree = tree_entries(repo, ref)
+        if root != repo and not tree.get(root):
+            raise ValueError(f"root is not a directory in {args.ref}: {root}")
+    elif not root.is_dir():
+        raise ValueError(f"root is not a directory: {root}")
+
+    current = Path(args.start).resolve() if args.start else root
+    if not current.is_relative_to(root):
+        current = root
+    while current != root and not (tree.get(current) if ref else current.is_dir()):
+        current = current.parent
+
+    recursive = False
+    sorts = ("name", "modified", "added")
+    sort_index = 0
+    dates = {}
+    query = ""
+    self_command = shlex.quote(str(Path(__file__).resolve()))
+    preview_command = f"{self_command} --preview {shlex.quote(str(repo or root))} {shlex.quote(ref or '')} {{1}} {{2}}"
+    copy_command = f"{self_command} --copy {{1}}"
+    activate_command = shlex.join([
+        str(Path(__file__).resolve()), "--activate", str(repo or root), ref or "", args.ref or "",
+    ]) + " {1} {2}"
+
+    while True:
+        if ref:
+            entries = {path: directory for path, directory in tree.items()
+                       if path != current and path.is_relative_to(current)
+                       and (recursive or path.parent == current)}
+        else:
+            entries = working_entries(current, recursive)
+        sort_mode = sorts[sort_index]
+        paths = sorted(entries, key=lambda path: str(path).casefold())
+        if sort_mode != "name":
+            if ref:
+                if sort_mode not in dates:
+                    dates[sort_mode] = history_dates(repo, ref, sort_mode == "added")
+                paths.sort(key=lambda path: dates[sort_mode].get(path, 0), reverse=True)
+            else:
+                def file_date(path):
+                    try:
+                        stat = path.lstat()
+                        return stat.st_mtime if sort_mode == "modified" else getattr(stat, "st_birthtime", stat.st_ctime)
+                    except OSError:
+                        return 0
+                paths.sort(key=file_date, reverse=True)
+
+        rows = b"".join(
+            os.fsencode(f"{encode_path(path)}\t{int(entries[path])}\t{display_path(path.relative_to(current))}{'/' if entries[path] else ''}\0")
+            for path in paths
+        )
+        header = "Enter open · Esc up · Ctrl-X copy\nCtrl-T recurse · Ctrl-S sort"
+        mode = "recursive" if recursive else "shallow"
+        label = f"{display_path(current)} [{args.ref or 'working tree'} · {mode}]"
+        result = subprocess.run([
+            "fzf", "--read0", "--print0", "--no-sort", "--layout=reverse", "--no-mouse",
+            "--delimiter=\t", "--with-nth=3..",
+            "--header", label + "\n" + header, "--prompt", sort_mode + "> ", "--query", query,
+            "--print-query", "--expect=esc,ctrl-t,ctrl-s",
+            "--bind", f"enter:transform({activate_command})",
+            "--preview", preview_command, "--preview-window=right:60%:wrap",
+            "--bind", f"ctrl-x:execute-silent({copy_command})",
+            "--bind", "alt-up:first,alt-down:last,shift-up:preview-up,shift-down:preview-down,alt-shift-up:preview-page-up,alt-shift-down:preview-page-down",
+        ], input=rows, stdout=subprocess.PIPE)
+        fields = result.stdout.split(b"\0")
+        if result.returncode not in (0, 1) or len(fields) < 3:
+            return
+        query = os.fsdecode(fields[0])
+        key = fields[1]
+        if key == b"esc":
+            if current == root:
+                return
+            current = current.parent
+            query = ""
+        elif key == b"ctrl-t":
+            recursive = not recursive
+        elif key == b"ctrl-s":
+            sort_index = (sort_index + 1) % len(sorts)
+        elif fields[2]:
+            path = decode_path(fields[2].split(b"\t", 1)[0])
+            if entries[path]:
+                current = path
+                query = ""
+            else:
+                open_file(path, repo, ref, args.ref)
+
+
+def main():
+    if len(sys.argv) == 6 and sys.argv[1] == "--preview":
+        _, _, repo, ref, path, directory = sys.argv
+        preview(decode_path(path), directory == "1", Path(repo), ref)
+        return
+    if len(sys.argv) == 7 and sys.argv[1] == "--activate":
+        _, _, repo, ref, label, path, directory = sys.argv
+        if directory == "1":
+            print("accept")
+        else:
+            open_file(decode_path(path), Path(repo), ref, label)
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == "--copy":
+        subprocess.run(["pbcopy"], input=os.fsencode(os.path.relpath(decode_path(sys.argv[2]))))
+        return
+    parser = argparse.ArgumentParser(
+        description="Fuzzy file explorer",
+        epilog="Enter opens a file or directory, Esc goes up, Ctrl-X copies the path, "
+               "Ctrl-T toggles recursion, Ctrl-S cycles sort order, Alt-Up/Down jumps "
+               "to list ends, Shift-Up/Down and Alt-Shift-Up/Down scroll the preview.",
+    )
+    parser.add_argument("--ref", help="browse the tree of a Git ref")
+    parser.add_argument("--start", help="start in this directory, or its nearest existing ancestor")
+    parser.add_argument("root", nargs="?", help="explorer root (defaults to the Git root or current directory)")
+    try:
+        explore(parser.parse_args())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"fze: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

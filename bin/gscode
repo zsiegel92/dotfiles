@@ -106,7 +106,7 @@ preview_current_file() {
     fi
 
     if command -v bat >/dev/null 2>&1; then
-        bat_args=(--color=always --paging=never --style=plain --wrap=character)
+        bat_args=(--color=always --paging=never --style=numbers --wrap=character)
         if [ -n "$cols" ]; then
             bat_args+=(--terminal-width="$cols")
         fi
@@ -121,7 +121,7 @@ preview_current_file() {
             bat "${bat_args[@]}" -- "$f"
         fi
     else
-        cat -- "$f"
+        cat -n -- "$f"
     fi
 }
 
@@ -601,6 +601,20 @@ if [ "$1" = "--open-file" ]; then
     exit 0
 fi
 
+# Internal: browse the selected file's directory on the right side.
+if [ "$1" = "--explore-file" ]; then
+    shift
+    base_ref="$1"
+    f="$2"
+    [ -n "$f" ] || exit 0
+    explorer="${SELF:h}/fze"
+    if is_range_spec "$base_ref"; then
+        parse_compare_range "$base_ref" || exit
+        exec "$explorer" --ref "$compare_right" --start "$(dirname -- "$f")"
+    fi
+    exec "$explorer" --start "$(dirname -- "$f")"
+fi
+
 # Internal: invoked by the fzf preview binding.
 if [ "$1" = "--preview-file" ]; then
     shift
@@ -996,11 +1010,12 @@ run_picker() {
         --preview-label "$preview_label"
         --preview-window "$preview_window"
         --bind "result:transform($fit_preview_cmd)"
-        --bind "alt-up:preview-up,alt-down:preview-down,alt-shift-up:preview-page-up,alt-shift-down:preview-page-down,alt-u:preview-page-up,alt-d:preview-page-down,page-up:preview-page-up,page-down:preview-page-down"
+        --bind "alt-up:last,alt-down:first,shift-up:preview-up,shift-down:preview-down,alt-shift-up:preview-page-up,alt-shift-down:preview-page-down,alt-u:preview-page-up,alt-d:preview-page-down,page-up:preview-page-up,page-down:preview-page-down"
         --bind "$open_stay_bind"
         --bind "$diff_bind"
         --bind "$hunk_bind"
         --bind "ctrl-x:execute-silent($quoted_self --copy-file {2})"
+        --bind "ctrl-y:execute($quoted_self --explore-file ${(q)base_ref} {2})"
         --bind "ctrl-p:transform($current_file_toggle_cmd)"
         --bind "ctrl-s:transform($preview_toggle_cmd)+transform($fit_preview_cmd)"
         --bind "ctrl-w:transform($query_mode_toggle_cmd)"

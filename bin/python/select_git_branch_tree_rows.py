@@ -6,9 +6,11 @@
 """Render select_git_branch rows as branch-tip ancestry views."""
 
 import collections
+import os
 import re
 import subprocess
 import sys
+import unicodedata
 
 ANSI_ESCAPE_PATTERN = re.compile(r"\x1b\[[0-9;]*m")
 PREVIEW_DECORATION_MARKER = "__GBS_BRANCH_PREVIEW__"
@@ -205,24 +207,90 @@ def print_branch_ancestry_preview(branch, include_before_main=False):
         print(line)
 
 
+def character_width(char):
+    if unicodedata.combining(char):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
+
+
+def display_width(text):
+    return sum(character_width(char) for char in text)
+
+
 def print_branch_parent_diff(parent_branch, branch):
     print(f"{parent_branch}..{branch}")
-    result = subprocess.run(
-        ["git", "diff", "--name-status", "--color=always", f"{parent_branch}..{branch}"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    diff_range = f"{parent_branch}..{branch}"
+    try:
+        status_output = subprocess.check_output(
+            ["git", "diff", "--name-status", "-z", diff_range, "--"]
+        )
+        stat_output = subprocess.check_output(
+            ["git", "diff", "--numstat", "-z", diff_range, "--"]
+        )
+    except subprocess.CalledProcessError as exc:
+        sys.exit(exc.returncode)
 
-    if result.returncode != 0:
-        sys.stderr.write(result.stderr)
-        sys.exit(result.returncode)
+    stats = {}
+    records = iter(stat_output.split(b"\0"))
+    for record in records:
+        if not record:
+            continue
+        added, deleted, path = record.split(b"\t", 2)
+        if not path:
+            old_path, path = next(records), next(records)
+        stats[path] = (added, deleted)
 
-    output = result.stdout.rstrip("\n")
-    if output:
-        print(output)
-    else:
+    rows = []
+    records = iter(status_output.split(b"\0"))
+    for status in records:
+        if not status:
+            continue
+        path = next(records)
+        if status.startswith((b"R", b"C")):
+            old_path, path = path, next(records)
+            label = f"{os.fsdecode(old_path)} → {os.fsdecode(path)}"
+        else:
+            label = os.fsdecode(path)
+        label = "".join(char if char.isprintable() else ascii(char)[1:-1] for char in label)
+        added, deleted = stats.get(path, (b"-", b"-"))
+        rows.append((status.decode(), label, added, deleted))
+
+    if not rows:
         print("(no file changes)")
+        return
+
+    total_added = sum(int(added) for _, _, added, _ in rows if added.isdigit())
+    total_deleted = sum(int(deleted) for _, _, _, deleted in rows if deleted.isdigit())
+    stat_width = max(len(added) + len(deleted) + 3 for _, _, added, deleted in rows)
+    status_width = max(len(status) for status, _, _, _ in rows)
+    try:
+        columns = int(os.environ.get("FZF_PREVIEW_COLUMNS", "80"))
+    except ValueError:
+        columns = 80
+    path_width = max(1, min(max(display_width(path) for _, path, _, _ in rows),
+                            columns - status_width - stat_width - 4))
+    status_colors = {"A": 32, "D": 31, "M": 33, "R": 36, "C": 36}
+    for status, path, added, deleted in rows:
+        width = display_width(path)
+        if width > path_width:
+            suffix = []
+            width = 1
+            for char in reversed(path):
+                char_width = character_width(char)
+                if width + char_width > path_width:
+                    break
+                suffix.append(char)
+                width += char_width
+            path = "…" + "".join(reversed(suffix))
+        path = path + " " * (path_width - width)
+        color = status_colors.get(status[0], 33)
+        added = added.decode() if added.isdigit() else "?"
+        deleted = deleted.decode() if deleted.isdigit() else "?"
+        print(f"\033[{color}m{status:<{status_width}}\033[0m {path} | "
+              f"\033[32m+{added}\033[0m \033[31m-{deleted}\033[0m")
+
+    print(f"{len(rows)} files changed, \033[32m+{total_added}\033[0m "
+          f"\033[31m-{total_deleted}\033[0m (net {total_added - total_deleted:+d})")
 
 
 def print_branch_parent_diff_preview(branch, view):

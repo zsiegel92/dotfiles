@@ -1022,6 +1022,30 @@
 		"when": "viewContainer.workbench.view.explorer.enabled"
 	},
 	{
+		"key": "cmd+k =",
+		"command": "type",
+		"args": {
+			"text": "========"
+		},
+		"when": "editorTextFocus && !editorReadonly"
+	},
+	{
+		"key": "alt+up",
+		"command": "workbench.action.terminal.sendSequence",
+		"args": {
+			"text": "\u001b[1;3A"
+		},
+		"when": "terminalFocus"
+	},
+	{
+		"key": "alt+down",
+		"command": "workbench.action.terminal.sendSequence",
+		"args": {
+			"text": "\u001b[1;3B"
+		},
+		"when": "terminalFocus"
+	},
+	{
 		"key": "alt+left",
 		"command": "workbench.action.terminal.sendSequence",
 		"args": {
@@ -1127,7 +1151,9 @@
 		"key": "cmd+k cmd+z",
 		"command": "extension.toggleTerminalPanelZoom",
 		"when": "terminalFocus && panelFocus && !terminalEditorFocus && !panelMaximized && terminalSplitPaneActive && panelPosition =~ /^(bottom|top)$/ && panelAlignment == center",
-		"args": { "widenSplit": true }
+		"args": {
+			"widenSplit": true
+		}
 	},
 	{
 		"key": "shift+cmd+[",

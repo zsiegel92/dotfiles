@@ -117,6 +117,11 @@ if [ "${#branches[@]}" -eq 0 ]; then
   exit
 fi
 
+json_dir=$(mktemp -d "${TMPDIR:-/tmp}/clean-local-branches-gh.XXXXXXXX") || exit
+trap 'rm -rf -- "$json_dir"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # Fetch PRs per branch via aliased GraphQL fields, in chunks to keep queries small.
 # Result: JSON array of {branch, oid, prs: [...]}, one entry per local branch.
 fetch_prs() {
@@ -169,10 +174,11 @@ fetch_prs() {
     done | jq -Rn '[inputs | split("\t") | {branch: .[0], oid: .[1]}]'
   ) || return
 
+  printf '%s\n' "$branch_info" > "$json_dir/branch_info.json" || return
   printf '%s\n' "${chunks[@]}" |
-    jq -s --argjson info "$branch_info" '
+    jq -s --slurpfile info "$json_dir/branch_info.json" '
       add
-      | map(. as $c | $info[$c.i] + {prs: $c.prs})
+      | map(. as $c | $info[0][$c.i] + {prs: $c.prs})
     '
 }
 
@@ -214,16 +220,20 @@ remote_branches_json=$(
   fi
 ) || exit
 
+printf '%s\n' "$prs_json" > "$json_dir/entries.json" || exit
+printf '%s\n' "$tip_statuses" > "$json_dir/tips.json" || exit
+printf '%s\n' "$remote_branches_json" > "$json_dir/remote_branches.json" || exit
+
 build_rows() {
   local include_no_pr_arg="$1"
 
   jq -nr \
     --arg include_no_pr "$include_no_pr_arg" \
-    --argjson entries "$prs_json" \
-    --argjson tips "$tip_statuses" \
-    --argjson remote_branches "$remote_branches_json" '
+    --slurpfile entries "$json_dir/entries.json" \
+    --slurpfile tips "$json_dir/tips.json" \
+    --slurpfile remote_branches "$json_dir/remote_branches.json" '
       def clean: tostring | gsub("[\t\r\n]"; " ");
-      def remote_status($branch): if any($remote_branches[]; . == $branch) then "remote:exists" else "remote:deleted" end;
+      def remote_status($branch): if any($remote_branches[0][]; . == $branch) then "remote:exists" else "remote:deleted" end;
       def color($kind):
         if $kind == "merged" then "\u001b[35m" + . + "\u001b[0m"
         elif $kind == "closed" then "\u001b[31m" + . + "\u001b[0m"
@@ -238,12 +248,12 @@ build_rows() {
           )
         | first;
 
-      $entries[]
+      $entries[0][]
       | . as $e
       | select(any($e.prs[]; .state == "OPEN") | not)
       | [$e.prs[]
           | select(.state == "MERGED" or .state == "CLOSED")
-          | . + {_tip: ($tips["\($e.oid):\(.headRefOid)"] // "diverged")}
+          | . + {_tip: ($tips[0]["\($e.oid):\(.headRefOid)"] // "diverged")}
           | select(._tip == "match" or ._tip == "behind")]
       | choose_done_pr as $pr
       | remote_status($e.branch) as $rs
