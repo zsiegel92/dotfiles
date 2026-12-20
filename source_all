@@ -1,12 +1,20 @@
 # Add this repo's command directories to PATH so all the standalone commands are
-# available. Source this from ~/.zshrc:
+# available. Source this from ~/.zshrc or ~/.bashrc:
 #   source ~/code/dotfiles/source_all
 #
 # bin/         the actual commands (where the work happens)
 # bin/aliases/ thin wrappers that just delegate to a command in bin/
 #
 # Run `dotfiles-help` to list every available command.
-DOTFILES_DIR="${0:a:h}"
+if [ -n "${ZSH_VERSION:-}" ]; then
+  DOTFILES_DIR="${0:a:h}"
+elif [ -n "${BASH_VERSION:-}" ]; then
+  DOTFILES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || return 1
+else
+  printf '%s\n' 'source_all requires Zsh or Bash' >&2
+  return 1
+fi
+
 for dir in "$DOTFILES_DIR/bin" "$DOTFILES_DIR/bin/aliases"; do
   case ":$PATH:" in
     *":$dir:"*) ;;
@@ -15,7 +23,8 @@ for dir in "$DOTFILES_DIR/bin" "$DOTFILES_DIR/bin/aliases"; do
 done
 
 if [ -n "${ZSH_VERSION:-}" ]; then
-  for function_file in "$DOTFILES_DIR"/zsh/functions/*.zsh(N); do
+  for function_file in "$DOTFILES_DIR"/zsh/functions/*.zsh; do
+    [ -f "$function_file" ] || continue
     source "$function_file"
   done
   unset function_file
