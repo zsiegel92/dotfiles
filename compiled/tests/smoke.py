@@ -97,6 +97,7 @@ def exercise(binary, root):
     commit("base.txt", "base\n")
     commit("sample.py", 'def example():\n    return "old"\n')
     commit("run-script", '#!/usr/bin/env python3\nprint("script")\n')
+    commit("uv-script", '#!/usr/bin/env -S uv run --script\ndef script():\n    return "old uv"\n')
     commit("multiline.py", 'message = """\none\ntwo\nthree\nfour\nfive\nsix\nolder words\n"""\n')
     git("checkout", "-b", "feature-a")
     commit("a.txt", "alpha\n")
@@ -123,6 +124,7 @@ def exercise(binary, root):
     mock.unlink()
     mock_bin.rmdir()
     (root / "sample.py").write_text('def example():\n    return "new"\n')
+    (root / "uv-script").write_text('#!/usr/bin/env -S uv run --script\ndef script():\n    return "new uv"\n')
     (root / "multiline.py").write_text('message = """\none\ntwo\nthree\nfour\nfive\nsix\nnewer words\n"""\n')
     (root / "base.txt").write_text("base\nnew content\n")
     (root / "scratch.txt").write_text("scratch\n")
@@ -168,6 +170,9 @@ def exercise(binary, root):
         preview_x, preview_y = picker.position("side-by-side · sample.py")
         assert preview_x >= prompt_x and preview_x < prompt_x + 5 and preview_y > prompt_y
         picker.wait('return "new"')
+        x, y = picker.position('return "new"')
+        assert picker.screen.buffer[y][x].fg == keyword.fg
+        assert picker.screen.buffer[y][x + len('return "')].fg == string.fg
         picker.send(b"\x12")  # Ctrl-R: move selector beside the preview
         # Use a distinct expected coordinate to avoid matching the old frame.
         deadline = time.monotonic() + 10
@@ -191,6 +196,28 @@ def exercise(binary, root):
         # The opening triple quote is outside the hunk. The token should
         # retain the same color as the string in sample.py's return statement.
         assert picker.screen.buffer[y][x].fg == string.fg
+        picker.send(b"\x03")
+        picker.close()
+
+    # Extensionless UV scripts need Python syntax in either layout, even if
+    # the shebang is outside the displayed hunk.
+    with Picker(binary, root, "gscode", "^uv-script$") as picker:
+        picker.wait('return "new uv"')
+        x, y = picker.position('return "new uv"')
+        assert picker.screen.buffer[y][x].fg == keyword.fg
+        assert picker.screen.buffer[y][x + len('return "')].fg == string.fg
+        picker.send(b"\x13")
+        picker.wait("side-by-side · uv-script")
+        picker.wait('return "new uv"')
+        x, y = picker.position('return "new uv"')
+        assert picker.screen.buffer[y][x].fg == keyword.fg
+        assert picker.screen.buffer[y][x + len('return "')].fg == string.fg
+        picker.send(b"\x13")
+        picker.wait("preview · uv-script")
+        picker.wait('return "new uv"')
+        x, y = picker.position('return "new uv"')
+        assert picker.screen.buffer[y][x].fg == keyword.fg
+        assert picker.screen.buffer[y][x + len('return "')].fg == string.fg
         picker.send(b"\x03")
         picker.close()
 

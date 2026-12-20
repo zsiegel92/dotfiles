@@ -48,9 +48,9 @@ In gscode, unified diffs put the complete picker (prompt, legend and results) to
 - Ctrl-J and Ctrl-K resize the picker.
 - `--layout auto|top|left` selects the initial placement.
 
-The shared terminal palette in `src/theme.rs` defines prompt, legend, status, line-count, border, selection and diff styles. The syntax theme is configured in the same module. Interactive output explicitly enables ANSI colors, like the original forced-color previews. The terminal still controls the font.
+The shared terminal palette in `src/theme.rs` defines prompt, legend, status, line-count, border, selection and diff styles. The high-contrast syntax scope palette is configured in the same module. Interactive output explicitly enables ANSI colors, like the original forced-color previews. The terminal still controls the font.
 
-Syntect uses a bundled grammar selected from the filename, extension or first line (including shebangs). Closely related grammars cover extensions such as TypeScript and Mojo when a dedicated grammar is unavailable. Both sides of a diff use syntax context from their own file version, including lines before the visible hunks. Additions and removals get distinct foreground markers and background colors while preserving the token colors.
+Syntect uses a bundled grammar selected from the filename, extension or first line (including env-based shebangs such as `uv run --script`). Closely related grammars cover extensions such as TypeScript and Mojo when a dedicated grammar is unavailable. Both sides of a diff use syntax context from their own file version, including lines before the visible hunks. Unified and side-by-side modes share the same token colors. Additions and removals get distinct foreground markers and background colors while preserving the token colors.
 
 ## Architecture
 

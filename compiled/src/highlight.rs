@@ -5,7 +5,7 @@ use ratatui::text::Span;
 use std::{collections::HashMap, ops::Range, path::Path};
 use syntect::{
     easy::HighlightLines,
-    highlighting::{Color, Theme, ThemeSet},
+    highlighting::{Color, Theme},
     parsing::SyntaxSet,
     util::LinesWithEndings,
 };
@@ -27,13 +27,9 @@ pub struct Highlighter {
 
 impl Highlighter {
     pub fn new() -> Self {
-        let mut themes = ThemeSet::load_defaults();
         Self {
             syntaxes: SyntaxSet::load_defaults_newlines(),
-            theme: themes
-                .themes
-                .remove(theme::SYNTAX_THEME)
-                .expect("bundled syntax theme"),
+            theme: theme::syntax_theme(),
         }
     }
 
@@ -65,8 +61,10 @@ impl Highlighter {
                 self.syntaxes.find_syntax_by_extension(related)
             })
             .or_else(|| {
-                self.syntaxes
-                    .find_syntax_by_first_line(source.lines().next().unwrap_or(""))
+                let first = source.lines().next().unwrap_or("");
+                shebang_extension(first)
+                    .and_then(|extension| self.syntaxes.find_syntax_by_extension(extension))
+                    .or_else(|| self.syntaxes.find_syntax_by_first_line(first))
             });
         let mut highlighter = syntax.map(|syntax| HighlightLines::new(syntax, &self.theme));
         let default = self.theme.settings.foreground.unwrap_or(Color::WHITE);
@@ -129,5 +127,30 @@ impl Highlighter {
         .into_iter()
         .map(|(number, spans)| (number as u32, spans))
         .collect()
+    }
+}
+
+// Grammar first-line patterns don't recognize every env-based interpreter
+// invocation. Resolve common wrappers from the snapshot's actual shebang.
+fn shebang_extension(first: &str) -> Option<&'static str> {
+    let script = first.strip_prefix("#!")?;
+    let mut words = script
+        .split_whitespace()
+        .map(|word| word.rsplit('/').next().unwrap_or(word));
+    let interpreter = words.next()?;
+    let interpreter = if interpreter == "env" {
+        words.find(|word| !word.starts_with('-') && !word.contains('='))?
+    } else {
+        interpreter
+    };
+    match interpreter {
+        "uv" if words.any(|word| word == "--script") => Some("py"),
+        name if name.starts_with("python") || name.starts_with("pypy") => Some("py"),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" => Some("sh"),
+        "node" | "nodejs" | "bun" | "deno" => Some("js"),
+        "ruby" => Some("rb"),
+        "perl" => Some("pl"),
+        "lua" => Some("lua"),
+        _ => None,
     }
 }

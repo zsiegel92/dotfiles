@@ -2,8 +2,6 @@
 //! Leave the terminal background and normal foreground inherited.
 use ratatui::style::{Color, Modifier, Style};
 
-pub const SYNTAX_THEME: &str = "base16-ocean.dark";
-
 pub const ACCENT: Color = Color::Rgb(127, 181, 206);
 pub const MUTED: Color = Color::Rgb(138, 153, 170);
 pub const BORDER: Color = Color::Rgb(82, 98, 115);
@@ -11,8 +9,8 @@ pub const SELECTION: Color = Color::Rgb(45, 58, 73);
 pub const ADDED: Color = Color::Rgb(143, 199, 151);
 pub const REMOVED: Color = Color::Rgb(235, 142, 147);
 pub const MODIFIED: Color = Color::Rgb(222, 187, 125);
-pub const ADD_BACKGROUND: Color = Color::Rgb(34, 55, 44);
-pub const REMOVE_BACKGROUND: Color = Color::Rgb(63, 39, 47);
+pub const ADD_BACKGROUND: Color = Color::Rgb(31, 47, 40);
+pub const REMOVE_BACKGROUND: Color = Color::Rgb(54, 37, 45);
 pub const DIFF_TEXT: Color = Color::Rgb(213, 224, 231);
 
 pub fn accent() -> Style {
@@ -46,6 +44,83 @@ pub fn diff_background(added: bool) -> Style {
 pub fn diff_marker(added: bool) -> Style {
     diff_background(added).fg(if added { ADDED } else { REMOVED })
 }
+/// Scope-based syntax colors shared by ordinary files and both diff layouts.
+/// Warm strings and cool identifiers retain their contrast on red/green fills.
+pub fn syntax_theme() -> syntect::highlighting::Theme {
+    use syntect::highlighting::{Color, FontStyle, StyleModifier, Theme, ThemeItem, ThemeSettings};
+
+    let rgb = |(r, g, b)| Color { r, g, b, a: 255 };
+    let rules = [
+        (
+            "comment, punctuation.definition.comment",
+            (155, 177, 154),
+            FontStyle::ITALIC,
+        ),
+        (
+            "string, punctuation.definition.string",
+            (255, 190, 146),
+            FontStyle::empty(),
+        ),
+        (
+            "constant.numeric, constant.language, constant.character, constant.other",
+            (177, 226, 161),
+            FontStyle::empty(),
+        ),
+        ("keyword, storage", (219, 169, 255), FontStyle::empty()),
+        ("keyword.operator", (145, 205, 242), FontStyle::empty()),
+        (
+            "storage.type, entity.name.type, entity.name.class, support.type, support.class",
+            (112, 222, 206),
+            FontStyle::empty(),
+        ),
+        (
+            "entity.name.function, support.function, variable.function",
+            (255, 224, 147),
+            FontStyle::empty(),
+        ),
+        (
+            "variable, meta.function.parameters",
+            (156, 212, 255),
+            FontStyle::empty(),
+        ),
+        (
+            "variable.language, support.constant",
+            (145, 205, 242),
+            FontStyle::empty(),
+        ),
+        ("punctuation", (159, 181, 198), FontStyle::empty()),
+        ("entity.name.tag", (145, 205, 242), FontStyle::empty()),
+        (
+            "entity.other.attribute-name",
+            (255, 224, 147),
+            FontStyle::empty(),
+        ),
+        ("markup.heading", (145, 205, 242), FontStyle::BOLD),
+        ("markup.bold", (255, 224, 147), FontStyle::BOLD),
+        ("invalid", (255, 129, 143), FontStyle::UNDERLINE),
+    ];
+
+    Theme {
+        name: Some("fz".into()),
+        settings: ThemeSettings {
+            foreground: Some(rgb((213, 224, 231))),
+            ..ThemeSettings::default()
+        },
+        scopes: rules
+            .into_iter()
+            .map(|(scope, color, font_style)| ThemeItem {
+                scope: scope.parse().expect("valid bundled syntax scope"),
+                style: StyleModifier {
+                    foreground: Some(rgb(color)),
+                    font_style: Some(font_style),
+                    background: None,
+                },
+            })
+            .collect(),
+        ..Theme::default()
+    }
+}
+
 pub fn syntax(style: syntect::highlighting::Style, default: syntect::highlighting::Color) -> Style {
     use syntect::highlighting::FontStyle;
     let mut result = Style::default();
