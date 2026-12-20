@@ -1,0 +1,78 @@
+mod actions;
+mod cli;
+mod preview;
+mod repo;
+mod screens;
+mod ui;
+
+use anyhow::Result;
+use cli::{start, HELP};
+use repo::Repo;
+use std::{ffi::OsStr, path::Path};
+use ui::run_ui;
+
+fn main() -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let mut args = std::env::args();
+    let exe = args.next().unwrap_or_default();
+    let name = Path::new(&exe)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("fz");
+    let commands = [
+        "gscode",
+        "gbs",
+        "gbscode",
+        "fze",
+        "gdn",
+        "fzcommits",
+        "restack-cmds",
+        "gsadd",
+    ];
+    let command = if commands.contains(&name) {
+        name.to_owned()
+    } else {
+        args.next().unwrap_or_default()
+    };
+    if command.is_empty() || command == "--help" {
+        println!("{HELP}");
+        return Ok(());
+    }
+    let args: Vec<_> = args.collect();
+    let discover_at = if command == "fze" {
+        // A positional root can be outside the shell's repository.
+        let mut position = None;
+        let mut skip = false;
+        for arg in &args {
+            if skip {
+                skip = false;
+                continue;
+            }
+            if arg == "--ref" || arg == "--start" {
+                skip = true;
+            } else if !arg.starts_with('-') {
+                position = Some(cwd.join(arg));
+            }
+        }
+        position.unwrap_or_else(|| cwd.clone())
+    } else {
+        cwd.clone()
+    };
+    let repo = Repo::discover(&discover_at)
+        .or_else(|error| {
+            if command == "fze"
+                && args
+                    .iter()
+                    .any(|arg| arg == "--ref" || arg.starts_with("--ref="))
+            {
+                Repo::discover(&cwd)
+            } else {
+                Err(error)
+            }
+        })
+        .ok();
+    if let Some(screen) = start(&command, args, repo.as_ref(), &cwd)? {
+        run_ui(screen, repo.as_ref(), &cwd)?;
+    }
+    Ok(())
+}
