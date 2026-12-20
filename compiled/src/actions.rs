@@ -1,6 +1,6 @@
 use crate::{
-    repo::{Comparison, Repo, Source},
-    screens::{change_screen, explorer, BranchView, Item, Mode, Screen},
+    repo::{Change, Comparison, Repo, Source},
+    screens::{change_screen, explorer, BranchView, Item, Mode, Placement, Screen},
 };
 use anyhow::{bail, Context, Result};
 use crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
@@ -45,7 +45,7 @@ fn diff_editor(repo: &Repo, left: &Source, right: &Source, path: &Path) -> Resul
         &[OsStr::new("--diff"), a.as_os_str(), b.as_os_str()],
     )
 }
-fn copy(text: &OsStr) -> Result<()> {
+pub fn copy(text: &OsStr) -> Result<()> {
     let mut child = Command::new("pbcopy").stdin(Stdio::piped()).spawn()?;
     child
         .stdin
@@ -108,6 +108,7 @@ pub fn handle(
         }
         if screen.side && matches!(screen.mode, Mode::Changes { .. }) {
             screen.side = false;
+            screen.placement = Placement::Auto;
             return Ok(Action::Stay);
         }
         return Ok(Action::Pop);
@@ -177,6 +178,17 @@ pub fn handle(
                 match ch {
                     's' => {
                         screen.side = !screen.side;
+                        screen.placement = Placement::Auto;
+                        return Ok(Action::Stay);
+                    }
+                    'r' => {
+                        let width = crossterm::terminal::size()
+                            .map(|(width, _)| width)
+                            .unwrap_or(120);
+                        screen.placement = match screen.placement(width) {
+                            Placement::Top => Placement::Left,
+                            _ => Placement::Top,
+                        };
                         return Ok(Action::Stay);
                     }
                     'p' => {
@@ -233,7 +245,7 @@ pub fn handle(
                     _ => {}
                 }
             }
-            if let Some(Item::Change(path, _, _)) = item {
+            if let Some(Item::Change(Change { path, .. })) = item {
                 let repo = require()?;
                 if ctrl {
                     match ch {
@@ -459,14 +471,14 @@ pub fn handle(
         Mode::Stage { original, selected } => {
             if ctrl && ch == 'a' {
                 for i in &screen.matches {
-                    if let Item::Change(path, _, _) = &screen.entries[*i].item {
+                    if let Item::Change(Change { path, .. }) = &screen.entries[*i].item {
                         selected.insert(path.clone());
                     }
                 }
                 return Ok(Action::Stay);
             }
             if key.code == K::Tab {
-                if let Some(Item::Change(path, _, _)) = item {
+                if let Some(Item::Change(Change { path, .. })) = item {
                     if !selected.remove(&path) {
                         selected.insert(path);
                     }
@@ -477,7 +489,7 @@ pub fn handle(
             if key.code == K::Enter {
                 let repo = require()?;
                 if selected.is_empty() && original.is_empty() {
-                    if let Some(Item::Change(path, _, _)) = item {
+                    if let Some(Item::Change(Change { path, .. })) = item {
                         selected.insert(path);
                     }
                 }

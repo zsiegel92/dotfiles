@@ -12,6 +12,8 @@ git2 = { version = "0.20", default-features = false, features = ["vendored-libgi
 fuzzy-matcher = "0.3"
 tempfile = "3"
 unicode-width = "0.2"
+unicode-segmentation = "1.12"
 pathdiff = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 lru = "0.12"
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-onig"] }

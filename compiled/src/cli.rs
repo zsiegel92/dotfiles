@@ -1,6 +1,6 @@
 use crate::{
     repo::{branch_tree, Comparison, Repo, Source},
-    screens::{change_screen, explorer, BranchView, Item, Mode, Screen},
+    screens::{change_screen, explorer, BranchView, Item, Mode, Placement, Screen},
 };
 use anyhow::{bail, Context, Result};
 use std::{
@@ -8,11 +8,13 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub const HELP: &str = "fz <gscode|gbs|gbscode|fze|gdn|fzcommits|restack-cmds|gsadd> [options]";
+pub const HELP: &str =
+    "fz <gscode|gbs|gbscode|fze|gdn|fzcommits|restack-cmds|gsadd|gtree|gtreec> [options]";
 fn command_help(command: &str) {
     match command {
         "gscode" => {
             println!("Usage: gscode [-s|--side-by-side] [-b REF|--branch REF|-g|--graph|-c RANGE|--compare RANGE] [query]\n");
+            println!("--layout auto|top|left; Ctrl-R switches layout, Ctrl-S resets the default.");
             for line in include_str!("../../bin/helpers/gscode_shortcuts.tsv").lines().filter(|line| !line.starts_with('#')) {
                 let fields: Vec<_> = line.split('\t').collect();
                 if fields.len() >= 5 {println!("{}: {}", fields[1].replace("@open_stay@", "Alt-Enter / Ctrl-Enter"), fields[4]);}
@@ -22,6 +24,7 @@ fn command_help(command: &str) {
         "fze" => println!("Usage: fze [--ref REF] [--start DIR] [root]\nEnter: open; Esc: up; Ctrl-X: copy; Ctrl-T: recurse; Ctrl-S: sort."),
         "gdn" => println!("Usage: gdn\nList files changed in main..HEAD."),
         "fzcommits" => println!("Usage: fzcommits FILE [--checkout] [-s|--side-by-side]\nEnter: open; Alt-Enter: open+stay; Ctrl-D: diff; Ctrl-S: toggle preview."),
+        "gtree" | "gtreec" => println!("Usage: {command}\nPrint the local branch tree (gtreec copies it)."),
         "restack-cmds" => println!("Usage: restack-cmds [--push|--no-push]\nPrint descendant tree and restack commands."),
         "gsadd" => println!("Usage: gsadd [query]\nTab: toggle; Ctrl-A: select all; Enter: apply; Ctrl-C: cancel."),
         _ => println!("{HELP}"),
@@ -86,6 +89,7 @@ pub fn start(
     let mut args = args.into_iter();
     let mut query = Vec::new();
     let mut side = false;
+    let mut placement = Placement::Auto;
     let mut value = None;
     let mut graph = false;
     let mut all = false;
@@ -115,6 +119,14 @@ pub fn start(
                 break;
             }
             ("gscode" | "fzcommits", "-s" | "--side-by-side") => side = true,
+            ("gscode", "--layout") => {
+                placement = match next()?.as_str() {
+                    "auto" => Placement::Auto,
+                    "top" => Placement::Top,
+                    "left" => Placement::Left,
+                    _ => bail!("--layout requires auto, top, or left"),
+                }
+            }
             ("gscode", "-c" | "--compare") => {
                 if value.is_some() || graph {
                     bail!("choose one comparison mode");
@@ -169,6 +181,25 @@ pub fn start(
             let repo = require()?;
             for change in repo.changes(&repo.compare("main..HEAD")?)? {
                 println!("{}", change.path.display());
+            }
+            return Ok(None);
+        }
+        "gtree" | "gtreec" => {
+            let branches = require()?.branches()?;
+            let tree = branch_tree(&branches, None)
+                .into_iter()
+                .map(|(_, label)| label)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let output = if tree.is_empty() {
+                tree
+            } else {
+                format!("{tree}\n")
+            };
+            if command == "gtreec" {
+                crate::actions::copy(std::ffi::OsStr::new(&output))?;
+            } else {
+                print!("{output}");
             }
             return Ok(None);
         }
@@ -311,6 +342,7 @@ pub fn start(
         _ => bail!("{HELP}"),
     };
     let mut screen = screen;
+    screen.placement = placement;
     screen.refresh(repo)?;
     if let (Mode::Branches { branches, .. }, Some(name)) = (&screen.mode, initial) {
         if let Some(index) = screen.matches.iter().position(

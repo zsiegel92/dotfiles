@@ -1,0 +1,302 @@
+//! Layout and drawing for the shared picker, separate from the event loop.
+use crate::{
+    screens::{Entry, Item, Mode, Placement, Screen},
+    theme,
+};
+use ratatui::{
+    layout::{Constraint, Layout, Rect},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Wrap},
+    Frame,
+};
+use unicode_width::UnicodeWidthStr;
+
+struct Panels {
+    selector: Rect,
+    preview: Rect,
+    footer: Rect,
+}
+
+fn panels(area: Rect, screen: &Screen) -> Panels {
+    let outer = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
+    let body = outer[0];
+    if matches!(screen.mode, Mode::Pager { changeset: false }) {
+        return Panels {
+            selector: Rect::default(),
+            preview: body,
+            footer: outer[1],
+        };
+    }
+    let (selector, preview) = match screen.placement(body.width) {
+        Placement::Top => {
+            // Fit small filtered lists, reserving the rest for the preview.
+            let legend = legend_lines(screen.header(), body.width.saturating_sub(2)).len() as u16;
+            let overhead = legend.saturating_add(3);
+            let desired =
+                overhead.saturating_add(screen.matches.len().min(u16::MAX as usize) as u16);
+            let max = ((u32::from(body.height) * u32::from(screen.selector) / 100) as u16)
+                .max(overhead.saturating_add(1));
+            let height = desired
+                .max(overhead.saturating_add(1))
+                .min(max)
+                .min(body.height.saturating_sub(3));
+            let split =
+                Layout::vertical([Constraint::Length(height), Constraint::Min(0)]).split(body);
+            (split[0], split[1])
+        }
+        _ => {
+            let split = Layout::horizontal([
+                Constraint::Percentage(screen.selector),
+                Constraint::Percentage(100 - screen.selector),
+            ])
+            .split(body);
+            (split[0], split[1])
+        }
+    };
+    Panels {
+        selector,
+        preview,
+        footer: outer[1],
+    }
+}
+
+fn title(screen: &Screen) -> String {
+    match &screen.mode {
+        Mode::Explorer {
+            current,
+            recursive,
+            sort,
+            ..
+        } => format!(
+            "{} · {} · {}",
+            current.display(),
+            if *recursive { "recursive" } else { "shallow" },
+            ["name", "modified", "added"][*sort]
+        ),
+        Mode::Changes { filter, .. } => format!(
+            "{} · {}",
+            screen.title,
+            ["all changes", "added", "deleted", "modified"][*filter]
+        ),
+        _ => screen.title.clone(),
+    }
+}
+
+fn prompt(screen: &Screen) -> &'static str {
+    match screen.mode {
+        Mode::Changes {
+            content_mode: true, ..
+        } => "content> ",
+        Mode::Changes { .. } | Mode::Explorer { .. } | Mode::Stage { .. } => "files> ",
+        Mode::Branches { .. } => "branches> ",
+        Mode::History { .. } => "commits> ",
+        Mode::Help => "shortcuts> ",
+        Mode::Pager { .. } => "files> ",
+    }
+}
+
+fn panel(title: Line<'static>) -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border())
+        .title(title)
+}
+
+fn legend_lines(header: &str, width: u16) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut spans = Vec::new();
+    let mut used = 0;
+    let width = width.max(1) as usize;
+    for shortcut in header.split(" · ") {
+        let (key, action) = shortcut.split_once(": ").unwrap_or((shortcut, ""));
+        let size = shortcut.width();
+        if used > 0 && used + size + 3 > width {
+            lines.push(Line::from(std::mem::take(&mut spans)));
+            used = 0;
+        }
+        if used > 0 {
+            spans.push(Span::styled(" · ", theme::muted()));
+            used += 3;
+        }
+        spans.push(Span::styled(key.to_owned(), theme::accent()));
+        if !action.is_empty() {
+            spans.push(Span::styled(format!(": {action}"), theme::muted()));
+        }
+        used += size;
+    }
+    if !spans.is_empty() {
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+fn entry_line(entry: &Entry, mode: &Mode) -> Line<'static> {
+    let mut spans = match &entry.item {
+        Item::Change(change) => theme::change_spans(
+            change.status,
+            &entry.search,
+            change.stats,
+            matches!(mode, Mode::Changes { .. }),
+        ),
+        Item::File(_, true) => vec![Span::styled(entry.label.clone(), theme::accent())],
+        Item::Branch(_) if entry.label.contains("* ") => {
+            vec![Span::styled(entry.label.clone(), theme::accent())]
+        }
+        _ => vec![Span::raw(entry.label.clone())],
+    };
+    if let (Mode::Stage { selected, .. }, Item::Change(change)) = (mode, &entry.item) {
+        spans.splice(
+            0..0,
+            [
+                Span::styled(
+                    if selected.contains(&change.path) {
+                        "● "
+                    } else {
+                        "○ "
+                    },
+                    theme::accent(),
+                ),
+                Span::styled(
+                    if change.staged {
+                        "staged "
+                    } else {
+                        "unstaged "
+                    },
+                    if change.staged {
+                        theme::status('A')
+                    } else {
+                        theme::muted()
+                    },
+                ),
+            ],
+        );
+    }
+    Line::from(spans)
+}
+
+fn draw_selector(frame: &mut Frame, screen: &Screen, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let block = panel(Line::from(vec![
+        Span::styled(format!(" {} ", title(screen)), theme::accent()),
+        Span::styled(
+            format!(" {}/{} ", screen.matches.len(), screen.entries.len()),
+            theme::muted(),
+        ),
+    ]));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.is_empty() {
+        return;
+    }
+    let legend = legend_lines(screen.header(), inner.width);
+    let header_height = (legend.len() as u16).min(inner.height.saturating_sub(2));
+    let parts = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(header_height),
+        Constraint::Min(0),
+    ])
+    .split(inner);
+    let label = prompt(screen);
+    let prompt_line = Line::from(vec![
+        Span::styled(label, theme::accent()),
+        Span::raw(screen.query.clone()),
+    ]);
+    let desired_width = label.width() + screen.query.width();
+    let offset = desired_width.saturating_sub(parts[0].width.saturating_sub(1) as usize) as u16;
+    frame.render_widget(Paragraph::new(prompt_line).scroll((0, offset)), parts[0]);
+    if !parts[1].is_empty() {
+        frame.render_widget(Paragraph::new(legend).wrap(Wrap { trim: true }), parts[1]);
+    }
+    let visible = parts[2].height as usize;
+    if visible != 0 {
+        let offset = screen.cursor.saturating_sub(visible.saturating_sub(1));
+        let list = screen
+            .matches
+            .iter()
+            .skip(offset)
+            .take(visible)
+            .map(|&i| ListItem::new(entry_line(&screen.entries[i], &screen.mode)))
+            .collect::<Vec<_>>();
+        let mut state = ListState::default().with_selected(
+            (!screen.matches.is_empty()).then_some(screen.cursor.saturating_sub(offset)),
+        );
+        frame.render_stateful_widget(
+            List::new(list)
+                .highlight_symbol("› ")
+                .highlight_style(theme::selection()),
+            parts[2],
+            &mut state,
+        );
+    }
+    // Use the user's terminal cursor rather than painting an imitation.
+    if parts[0].width > 0 {
+        frame.set_cursor_position((
+            parts[0].x
+                + (desired_width
+                    .saturating_sub(offset as usize)
+                    .min(parts[0].width.saturating_sub(1) as usize) as u16),
+            parts[0].y,
+        ));
+    }
+}
+
+pub fn preview_width(area: Rect, screen: &Screen) -> usize {
+    panels(area, screen).preview.width.saturating_sub(2) as usize
+}
+
+pub fn draw(
+    frame: &mut Frame,
+    screen: &mut Screen,
+    lines: Option<&[Line<'static>]>,
+    loading: bool,
+    spinner: &str,
+    status: &str,
+) {
+    let regions = panels(frame.area(), screen);
+    draw_selector(frame, screen, regions.selector);
+    let file_view = matches!(
+        screen.mode,
+        Mode::Changes {
+            file_preview: true,
+            ..
+        }
+    );
+    let heading = if file_view {
+        "file"
+    } else if screen.side {
+        "side-by-side"
+    } else {
+        "preview"
+    };
+    let mut heading = vec![Span::styled(format!(" {heading} "), theme::accent())];
+    if let Some(entry) = screen.current() {
+        heading.push(Span::styled(format!("· {} ", entry.search), theme::muted()));
+    }
+    let visible = regions.preview.height.saturating_sub(2) as usize;
+    let display = if let Some(lines) = lines {
+        screen.scroll = screen
+            .scroll
+            .min(lines.len().saturating_sub(visible.max(1)));
+        lines
+            .iter()
+            .skip(screen.scroll)
+            .take(visible)
+            .cloned()
+            .collect::<Vec<_>>()
+    } else if loading {
+        vec![Line::styled(format!("{spinner} Loading…"), theme::accent())]
+    } else {
+        vec![]
+    };
+    frame.render_widget(
+        Paragraph::new(display).block(panel(Line::from(heading))),
+        regions.preview,
+    );
+    frame.render_widget(
+        Paragraph::new(status).style(theme::status('M')),
+        regions.footer,
+    );
+}

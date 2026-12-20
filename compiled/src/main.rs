@@ -1,9 +1,12 @@
 mod actions;
 mod cli;
+mod highlight;
 mod preview;
 mod repo;
 mod screens;
+mod theme;
 mod ui;
+mod view;
 
 use anyhow::Result;
 use cli::{start, HELP};
@@ -28,6 +31,8 @@ fn main() -> Result<()> {
         "fzcommits",
         "restack-cmds",
         "gsadd",
+        "gtree",
+        "gtreec",
     ];
     let command = if commands.contains(&name) {
         name.to_owned()

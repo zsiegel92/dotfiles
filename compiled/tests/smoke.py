@@ -45,6 +45,13 @@ class Picker:
                 self.stream.feed(os.read(self.master, 65536))
         raise AssertionError(f"Expected {text!r}\n" + "\n".join(self.screen.display))
 
+    def position(self, text):
+        for y, line in enumerate(self.screen.display):
+            x = line.find(text)
+            if x >= 0:
+                return x, y
+        raise AssertionError(f"Missing {text!r} on screen")
+
     def send(self, data):
         os.write(self.master, data)
 
@@ -88,6 +95,9 @@ def exercise(binary, root):
     git("config", "commit.gpgsign", "false")
     git("config", "core.hooksPath", "/dev/null")
     commit("base.txt", "base\n")
+    commit("sample.py", 'def example():\n    return "old"\n')
+    commit("run-script", '#!/usr/bin/env python3\nprint("script")\n')
+    commit("multiline.py", 'message = """\none\ntwo\nthree\nfour\nfive\nsix\nolder words\n"""\n')
     git("checkout", "-b", "feature-a")
     commit("a.txt", "alpha\n")
     git("checkout", "-b", "feature-b")
@@ -95,6 +105,25 @@ def exercise(binary, root):
     assert run("gdn").splitlines() == ["a.txt", "b.txt"]
     git("checkout", "main")
     assert "git merge --no-edit feature-a" in run("restack-cmds", "--no-push")
+    tree = run("gtree")
+    assert tree == "* main\n└─ feature-a\n   └─ feature-b\n"
+    # Validate the clipboard integration without touching the real clipboard.
+    mock_bin = root / "mock-bin"
+    mock_bin.mkdir()
+    mock = mock_bin / "pbcopy"
+    mock.write_text('#!/bin/sh\ncat > "$FZ_TEST_CLIPBOARD"\n')
+    mock.chmod(0o755)
+    clipboard = root / "clipboard"
+    subprocess.run([binary, "gtreec"], cwd=root, check=True, env={
+        **os.environ, "PATH": str(mock_bin) + os.pathsep + os.environ["PATH"],
+        "FZ_TEST_CLIPBOARD": str(clipboard),
+    })
+    assert clipboard.read_text() == tree
+    clipboard.unlink()
+    mock.unlink()
+    mock_bin.rmdir()
+    (root / "sample.py").write_text('def example():\n    return "new"\n')
+    (root / "multiline.py").write_text('message = """\none\ntwo\nthree\nfour\nfive\nsix\nnewer words\n"""\n')
     (root / "base.txt").write_text("base\nnew content\n")
     (root / "scratch.txt").write_text("scratch\n")
 
@@ -117,6 +146,54 @@ def exercise(binary, root):
         picker.send(b"\x03")
         picker.close()
 
+    with Picker(binary, root, "gscode", "sample.py") as picker:
+        picker.wait('return "new"')
+        prompt_x, prompt_y = picker.position("files>")
+        preview_x, preview_y = picker.position("preview · sample.py")
+        assert preview_x > prompt_x and preview_y < prompt_y
+        x, y = picker.position('return "new"')
+        keyword = picker.screen.buffer[y][x]
+        string = picker.screen.buffer[y][x + len('return "')]
+        assert keyword.fg != string.fg
+        assert keyword.bg == string.bg != "default"
+        x, y = picker.position("(M) sample.py")
+        assert picker.screen.buffer[y][x + 1].fg != picker.screen.buffer[y][x + 4].fg
+        x, y = picker.position("enter: code")
+        assert picker.screen.buffer[y][x].fg != picker.screen.buffer[y][x + len("enter: ")].fg
+        x, y = picker.position('return "old"')
+        assert picker.screen.buffer[y][x].bg != keyword.bg
+
+        picker.send(b"\x13")  # Ctrl-S: side-by-side, top picker
+        picker.wait("side-by-side · sample.py")
+        preview_x, preview_y = picker.position("side-by-side · sample.py")
+        assert preview_x >= prompt_x and preview_x < prompt_x + 5 and preview_y > prompt_y
+        picker.wait('return "new"')
+        picker.send(b"\x12")  # Ctrl-R: move selector beside the preview
+        # Use a distinct expected coordinate to avoid matching the old frame.
+        deadline = time.monotonic() + 10
+        while picker.position("side-by-side · sample.py")[0] < 20 and time.monotonic() < deadline:
+            if select.select([picker.master], [], [], 0.1)[0]:
+                picker.stream.feed(os.read(picker.master, 65536))
+        assert picker.position("side-by-side · sample.py")[0] > 20
+        picker.send(b"\x10")  # Ctrl-P: syntax-highlighted current file
+        picker.wait("file · sample.py")
+        picker.wait('return "new"')
+        x, y = picker.position('return "new"')
+        assert picker.screen.buffer[y][x].fg != picker.screen.buffer[y][x + len('return "')].fg
+        assert picker.screen.buffer[y][x].bg == "default"
+        picker.send(b"\x03")
+        picker.close()
+
+    with Picker(binary, root, "gscode", "--layout=top", "multiline.py") as picker:
+        picker.wait("newer words")
+        assert picker.position("preview · multiline.py")[1] > picker.position("files>")[1]
+        x, y = picker.position("newer words")
+        # The opening triple quote is outside the hunk. The token should
+        # retain the same color as the string in sample.py's return statement.
+        assert picker.screen.buffer[y][x].fg == string.fg
+        picker.send(b"\x03")
+        picker.close()
+
     with Picker(binary, root, "gsadd", "scratch") as picker:
         picker.wait("scratch.txt")
         picker.send(b"\t")
@@ -128,6 +205,24 @@ def exercise(binary, root):
         picker.wait("b.txt")
         picker.send(b"b.txt")
         picker.wait("beta")
+        picker.send(b"\x03")
+        picker.close()
+
+    with Picker(binary, root, "fze", "--ref", "main") as picker:
+        picker.wait("sample.py")
+        picker.send(b"sample.py")
+        picker.wait('return "old"')
+        x, y = picker.position('return "old"')
+        assert picker.screen.buffer[y][x].fg != picker.screen.buffer[y][x + len('return "')].fg
+        picker.send(b"\x03")
+        picker.close()
+
+    with Picker(binary, root, "fze", "--ref", "main") as picker:
+        picker.wait("run-script")
+        picker.send(b"run-script")
+        picker.wait('print("script")')
+        x, y = picker.position('print("script")')
+        assert picker.screen.buffer[y][x].fg != picker.screen.buffer[y][x + len('print("')].fg
         picker.send(b"\x03")
         picker.close()
 
@@ -157,4 +252,4 @@ if __name__ == "__main__":
     )
     with tempfile.TemporaryDirectory(prefix="fz-smoke-") as tmp:
         exercise(binary, Path(tmp))
-    print("PASS all eight compiled commands")
+    print("PASS all ten compiled commands and UI layout/highlighting checks")

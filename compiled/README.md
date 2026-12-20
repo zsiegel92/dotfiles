@@ -1,6 +1,6 @@
 # fz V0
 
-An experimental native implementation of the dotfiles Git and filesystem pickers. All eight commands share one executable and one terminal UI. The shell versions in `bin/` are the reference implementation.
+An experimental native implementation of the dotfiles Git and filesystem pickers. All ten commands share one executable and one terminal UI. The shell versions in `bin/` are the reference implementation.
 
 ## Try it
 
@@ -17,7 +17,7 @@ The executable also recognizes the original command names when invoked through s
 
 ```sh
 mkdir -p /tmp/fz-v0-bin
-for cmd in gscode gbs gbscode fze gdn fzcommits restack-cmds gsadd; do
+for cmd in gscode gbs gbscode fze gdn fzcommits restack-cmds gsadd gtree gtreec; do
   ln -sf "$PWD/compiled/target/release/fz" "/tmp/fz-v0-bin/$cmd"
 done
 export PATH="/tmp/fz-v0-bin:$PATH"
@@ -27,27 +27,44 @@ export PATH="/tmp/fz-v0-bin:$PATH"
 
 | Command | V0 functionality |
 | --- | --- |
-| `gscode [-s] [-b REF \| -g \| -c A..B] [query]` | Working-tree, branch, nearest-parent, and explicit two- or three-dot comparisons. Filename/content queries, status filters, unified and side-by-side previews, editor actions, directory drill-down, diff pager, and keyboard help. |
+| `gscode [-s] [--layout auto/top/left] [-b REF \| -g \| -c A..B] [query]` | Working-tree, branch, nearest-parent, and explicit two- or three-dot comparisons. Filename/content queries, status filters, unified and side-by-side previews, editor actions, directory drill-down, diff pager, and keyboard help. |
 | `gbs [-g \| -f \| -h \| -y] [-a] [query]` | Local branch picker, nearest-parent tree, DAG and commit-graph layouts, switch-and-stay, copy branch/range, and GitLab MR action. |
 | `gbscode [gbs options] [query]` | Branch picker with nested side-by-side changed-file view. Returning restores the previous branch selection and query. |
 | `fze [--ref REF] [--start DIR] [root]` | Filesystem or committed tree explorer. Directory navigation, recursion, filename/date sorting, file and directory previews, copy and editor actions. |
 | `gdn` | Changed paths in main..HEAD. |
 | `fzcommits FILE [--checkout] [-s]` | File history, unified/side-by-side previews, open committed snapshots, parent diff, optional guarded restore. |
 | `restack-cmds [--no-push]` | Print the inferred descendant tree and restack commands. |
+| `gtree` / `gtreec` | Print the same local branch tree as gbs -g, or copy it to the clipboard. |
 | `gsadd [query]` | Stage picker with staged files preselected, Tab toggling and Ctrl-A selection. Apply or cancel with the original keys. |
 
 The pickers use the original Ctrl-letter shortcuts. Alt-Enter works for open/switch-and-stay, as does Ctrl-Enter when the terminal sends a distinct modified Enter event. Ctrl-J is the branch switch-and-stay fallback. Arrow and modified-arrow navigation, Esc and Ctrl-C work within the nested screens.
 
+## Layout and colors
+
+In gscode, unified diffs put the complete picker (prompt, legend and results) to the left of the preview. Side-by-side diffs put it above the preview, fitting short result lists to leave more space for the diff. Narrow terminals use the stacked layout automatically.
+
+- Ctrl-S toggles unified/side-by-side and selects the new mode's default placement.
+- Ctrl-R moves the picker between the top and left of the preview.
+- Ctrl-J and Ctrl-K resize the picker.
+- `--layout auto|top|left` selects the initial placement.
+
+The shared terminal palette in `src/theme.rs` defines prompt, legend, status, line-count, border, selection and diff styles. The syntax theme is configured in the same module. Interactive output explicitly enables ANSI colors, like the original forced-color previews. The terminal still controls the font.
+
+Syntect uses a bundled grammar selected from the filename, extension or first line (including shebangs). Closely related grammars cover extensions such as TypeScript and Mojo when a dedicated grammar is unavailable. Both sides of a diff use syntax context from their own file version, including lines before the visible hunks. Additions and removals get distinct foreground markers and background colors while preserving the token colors.
+
 ## Architecture
 
-Rust gives us ownership of the repository data, the terminal event loop, and the preview display. Libgit2 provides object storage, index and worktree reads, revision resolution, tree walking, and diff construction. Ratatui and Crossterm provide terminal rendering and input. SkimMatcher supplies fuzzy matching, with a small implementation of common fzf query operators.
+Rust gives us ownership of the repository data, the terminal event loop, and the preview display. Libgit2 provides object storage, index and worktree reads, revision resolution, tree walking, and diff construction. Ratatui and Crossterm provide terminal rendering and input. SkimMatcher supplies fuzzy matching, with a small implementation of common fzf query operators. Syntect supplies syntax parsing using bundled grammar data and Oniguruma.
 
 ```
 cli.rs                     command flags and initial screen construction
 repo.rs                    typed Git sources, comparisons, ancestry and history
 screens.rs                 typed entries, screen modes, filtering and navigation data
 actions.rs                 keyboard handlers and external app integration
-preview.rs                 background preview worker, diff rows and rendering
+preview.rs                 background preview worker, styled diff rows and wrapping
+highlight.rs               language inference and syntax parsing
+theme.rs                   shared semantic palette and syntax theme
+view.rs                    picker layout and themed rendering
 ui.rs                      terminal loop, screen stack and preview cache
 ```
 
@@ -55,15 +72,15 @@ The central abstraction is a comparison of typed sources (commit OID, index, wor
 
 A branch ancestry scan caches decoded commit parent lists across all branches. Branch views and restack planning use the same inferred parents. File history compares cached tree-entry identities before requesting a patch. The explorer caches commit-history dates by OID, and filename/content filtering retains file contents for subsequent keystrokes.
 
-The UI owns a screen stack, so drill-down and help require neither a new terminal process nor reconstructing the parent's picker state. The preview worker owns its own libgit2 handle and shares an immutable comparison-summary cache with the UI repository handle. It processes the focused item first and opportunistically preloads neighboring items. New requests supersede queued work. A bounded LRU stores preview rows, and generation numbers prevent stale worktree results from being applied after a refresh. Committed previews survive view refreshes.
+The UI owns a screen stack, so drill-down and help require neither a new terminal process nor reconstructing the parent's picker state. The preview worker owns its own libgit2 handle and shares an immutable comparison-summary cache with the UI repository handle. It processes the focused item first and opportunistically preloads neighboring items. New requests supersede queued work. A bounded LRU stores preview rows, and generation numbers prevent stale worktree results from being applied after a refresh. Committed previews survive view refreshes. Syntax parsing is performed by the worker, and only visible hunk source lines become owned syntax spans. The UI caches the current reflowed preview by width and diff mode, and draws only the visible physical rows during scrolling.
 
-There is no fzf, jq, bat, delta, Hunk, Python, or shell process in the read/preview pipeline. The release binary on the development Mac is approximately 2.3 MB and links to OS-provided libraries.
+There is no fzf, jq, bat, delta, Hunk, Python, or shell process in the read/preview pipeline. The release binary on the development Mac is approximately 3.5 MB and links to OS-provided libraries.
 
 ## Current boundaries
 
 - Git mutations (checkout, stage/reset, and restore) use the existing Git executable. This deliberately retains Git's handling of checkout safety, index locking, clean filters, hooks, and unusual worktrees while the native read path is exercised. Replacing these calls safely is a remaining part of full integration. Staging multiple operations still has the same separate reset/add failure boundary as the legacy tool.
 - VS Code, pbcopy, and glab remain external application integrations. Snapshots written for editors have unique temporary directories and are retained because VS Code can read them after the picker exits.
-- Preview rendering has basic diff colors, side-by-side pairing, line-numbered file previews, and wrapping. Syntax highlighting, exact delta/Hunk rendering, richer changeset navigation, fzf's full extended-query grammar and custom fzf options are future parity work. The branch graph renderer uses native commit lanes and branch tips, with simplified connector rendering.
+- Preview rendering has syntax highlighting, diff backgrounds, side-by-side pairing, line-numbered file previews, and physical-row wrapping. Exact delta/Hunk rendering, richer changeset navigation, fzf's full extended-query grammar and custom fzf options are future parity work. The branch graph renderer uses native commit lanes and branch tips, with simplified connector rendering.
 - Initial list generation, large history/date scans and the first content search still execute synchronously. Previews run asynchronously with a loading indicator and adjacent-item prefetch. Large repositories need further profiling, bounded preview memory by byte size, cancellable list loading, and more granular cache invalidation.
 - Libgit2 is a separate Git implementation. Test additional repository formats, shallow/partial repositories, worktree changes during a session, renames, binary files, submodules, and special filenames before retiring the existing commands.
 
@@ -76,7 +93,7 @@ cargo build --release --manifest-path compiled/Cargo.toml
 uv run --script compiled/tests/smoke.py compiled/target/release/fz
 ```
 
-The smoke test uses a throwaway repository and a real PTY with a terminal parser. It exercises all eight commands, verifies returning from a nested picker, stages an untracked file, switches branches, and checks that restoring a dirty file is blocked.
+The smoke test uses a throwaway repository and a real PTY with a terminal parser. It exercises all ten commands, verifies returning from a nested picker, stages an untracked file, switches branches, and checks that restoring a dirty file is blocked. It verifies the gtree output and clipboard payload with a mock clipboard, checks actual PTY screen coordinates for layout changes, and inspects ANSI foreground and background colors for syntax and diff rendering.
 
 A small warm-process benchmark on the development Mac used a fixture with 21 commits and 20 stacked branches. Each command was run seven times after one warm-up. Both output pairs matched exactly.
 

@@ -1,6 +1,6 @@
 use crate::{
     preview::{clean, Preview},
-    repo::{branch_tree, Branch, Comparison, Repo, Source},
+    repo::{branch_tree, Branch, Change, Comparison, Repo, Source},
 };
 use anyhow::{anyhow, Result};
 use git2::Oid;
@@ -11,7 +11,7 @@ use std::{
 
 #[derive(Clone)]
 pub enum Item {
-    Change(PathBuf, char, bool),
+    Change(Change),
     Branch(usize),
     File(PathBuf, bool),
     Commit(Oid),
@@ -71,6 +71,13 @@ pub enum Mode {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    Auto,
+    Top,
+    Left,
+}
+
 pub struct Screen {
     pub mode: Mode,
     pub title: String,
@@ -81,6 +88,7 @@ pub struct Screen {
     pub scroll: usize,
     pub side: bool,
     pub selector: u16,
+    pub placement: Placement,
     content_cache: HashMap<PathBuf, Option<String>>,
 }
 
@@ -96,7 +104,19 @@ impl Screen {
             cursor: 0,
             scroll: 0,
             selector: 45,
+            placement: Placement::Auto,
             content_cache: HashMap::new(),
+        }
+    }
+
+    pub fn placement(&self, width: u16) -> Placement {
+        match self.placement {
+            Placement::Auto if matches!(self.mode, Mode::Changes { .. }) && self.side => {
+                Placement::Top
+            }
+            Placement::Auto if width < 90 => Placement::Top,
+            Placement::Auto => Placement::Left,
+            placement => placement,
         }
     }
 
@@ -119,16 +139,9 @@ impl Screen {
                     .unwrap_or_else(|| change.path.clone());
                     let label = clean(&display.to_string_lossy());
                     entries.push(Entry {
-                        label: format!(
-                            "({}) {label} {}",
-                            change.status,
-                            change
-                                .stats
-                                .map(|(a, d)| format!("(+{a} -{d})"))
-                                .unwrap_or_else(|| "(+? -?)".into())
-                        ),
+                        label: label.clone(),
                         search: label,
-                        item: Item::Change(change.path.clone(), change.status, false),
+                        item: Item::Change(change.clone()),
                         preview: Preview::Diff {
                             path: change.path,
                             comparison: comparison.clone(),
@@ -155,9 +168,9 @@ impl Screen {
                         right: Source::Index,
                     });
                     entries.push(Entry {
-                        label: format!("({}) {label}", change.status),
+                        label: label.clone(),
                         search: label,
-                        item: Item::Change(change.path.clone(), change.status, change.staged),
+                        item: Item::Change(change.clone()),
                         preview: Preview::Diff {
                             path: change.path,
                             comparison: Comparison {
@@ -452,6 +465,12 @@ impl Screen {
             }
             Mode::Pager { .. } => return Ok(()),
             Mode::Help => {
+                entries.push(Entry {
+                    label: "Ctrl-R  picker layout".into(),
+                    search: "Ctrl-R picker layout top left".into(),
+                    item: Item::Help,
+                    preview: Preview::Text("Switch the picker and preview between stacked and left/right layouts. Ctrl-S selects the default for the new diff mode.".into()),
+                });
                 for text in include_str!("../../bin/helpers/gscode_shortcuts.tsv")
                     .lines()
                     .filter(|line| !line.starts_with('#'))
@@ -495,7 +514,7 @@ impl Screen {
                     ..
                 } = &self.mode
                 {
-                    if let Item::Change(path, status, _) = &entry.item {
+                    if let Item::Change(Change { path, status, .. }) = &entry.item {
                         if *filter != 0 && *status != [' ', 'A', 'D', 'M'][*filter] {
                             return None;
                         }
@@ -529,7 +548,7 @@ impl Screen {
 
     pub fn header(&self) -> &'static str {
         match self.mode {
-            Mode::Changes {..} => "enter: code · alt-enter: open+stay · ctrl-d: code --diff · ctrl-y: browse folder · ctrl-p: current file · ctrl-s: side-by-side · ctrl-t: filter · ctrl-w: search · ctrl-x: copy · ctrl-o/h: pager · ctrl-j/k: resize · ctrl-l: shortcuts",
+            Mode::Changes {..} => "enter: code · alt-enter: open+stay · ctrl-d: code --diff · ctrl-y: browse folder · ctrl-p: current file · ctrl-s: side-by-side · ctrl-t: filter · ctrl-w: search · ctrl-x: copy · ctrl-o/h: pager · ctrl-j/k: resize · ctrl-r: layout · ctrl-l: shortcuts",
             Mode::Branches {..} => "enter: select branch · ctrl-enter: switch+stay · ctrl-g/f/h/y: views · ctrl-w: MR · ctrl-b: copy branch · ctrl-x: copy range",
             Mode::Explorer {..} => "enter: open · esc: up · ctrl-x: copy · ctrl-t: recurse · ctrl-s: sort",
             Mode::History {..} => "enter: open · alt-enter: open+stay · ctrl-d: code --diff · ctrl-s: side-by-side",
