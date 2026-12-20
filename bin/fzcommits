@@ -1,71 +1,153 @@
 #!/usr/bin/env bash
-# Browse the commits that touched a file; preview each version of the file.
-#   fzcommits <file>             show selected version (file restored to HEAD on exit)
-#   fzcommits <file> --checkout  restore the file to the selected commit's version
-#   -s, --side-by-side           start with a side-by-side diff preview (needs delta)
-# Ctrl-S toggles the preview between unified and side-by-side diffs.
-# In all cases, Ctrl-C restores the file to HEAD.
-HELPERS="$(cd "$(dirname "$0")" && pwd)/helpers"
-usage() { echo "Usage: fzcommits <file> [--checkout] [-s|--side-by-side]"; }
+# Browse a file's committed changes and open snapshots in VS Code.
+set -o pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+usage() {
+  cat <<'HELP'
+Usage: fzcommits <file> [--checkout] [-s|--side-by-side]
+
+Enter       Open the selected commit's file in VS Code
+Alt-Enter   Open the file and stay in the picker (Ctrl-Enter if supported)
+Ctrl-D      Open the commit's parent vs commit diff in VS Code
+Ctrl-S      Toggle unified and side-by-side previews
+Alt-Up/Down Scroll the preview
+
+-s, --side-by-side  Start with a side-by-side preview (requires delta)
+--checkout          Make Enter explicitly restore the selected file instead
+HELP
+}
+
+commit_diff() {
+  git --literal-pathspecs diff-tree --root --no-commit-id -r -p \
+    --no-renames --no-ext-diff --no-textconv --color=always "$1" -- "$FZC_FILE"
+}
+
+preview_commit() {
+  if [[ "$1" == unified ]]; then
+    commit_diff "$2"
+  elif command -v delta >/dev/null 2>&1; then
+    commit_diff "$2" | delta --side-by-side --line-numbers \
+      --width "${FZF_PREVIEW_COLUMNS:-120}" --paging=never
+  else
+    echo "fzcommits: side-by-side mode requires delta." >&2
+  fi
+}
+
+open_commit() {
+  local mode="$1" commit="$2" parent basename tmpdir left right
+  basename=$(basename "$FZC_FILE")
+  if [[ "$mode" == file ]] && ! git cat-file -e "$commit:./$FZC_FILE" 2>/dev/null; then
+    echo "fzcommits: $FZC_FILE does not exist in commit $commit" >&2
+    return 1
+  fi
+
+  # Keep independent snapshots so subsequent opens cannot overwrite an editor's
+  # contents. VS Code may read them after this process has exited.
+  tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/fzcommits.XXXXXXXX") || return
+  right="$tmpdir/${commit:0:12}/$basename"
+  mkdir -p "$(dirname "$right")" || return
+  if git cat-file -e "$commit:./$FZC_FILE" 2>/dev/null; then
+    git cat-file blob "$commit:./$FZC_FILE" >"$right" || return
+  else
+    : >"$right" || return
+  fi
+  if [[ "$mode" == file ]]; then
+    code "$right"
+    return
+  fi
+
+  parent=$(git rev-parse --verify --quiet "$commit^") || parent=empty-tree
+  left="$tmpdir/${parent:0:12}/$basename"
+  mkdir -p "$(dirname "$left")" || return
+  if [[ "$parent" != empty-tree ]] && git cat-file -e "$parent:./$FZC_FILE" 2>/dev/null; then
+    git cat-file blob "$parent:./$FZC_FILE" >"$left" || return
+  else
+    : >"$left" || return
+  fi
+  code --diff "$left" "$right"
+}
+
+# fzf invokes these actions in a child shell, using the inherited file path.
+case "$1" in
+  --preview) preview_commit "$2" "$3"; exit $? ;;
+  --open) open_commit "$2" "$3"; exit $? ;;
+  --toggle-preview)
+    if [[ "$FZF_PREVIEW_LABEL" == " side-by-side " ]]; then
+      printf '%s' 'change-preview-label[ unified ]+change-preview["$FZC_SELF" --preview unified {1}]'
+    elif command -v delta >/dev/null 2>&1; then
+      printf '%s' 'change-preview-label[ side-by-side ]+change-preview["$FZC_SELF" --preview side-by-side {1}]'
+    fi
+    exit 0 ;;
+esac
+
 FILE=""
-USE_CHECKOUT="0"
-SIDE_BY_SIDE="0"
-for arg in "$@"; do
-  case "$arg" in
-    --checkout) USE_CHECKOUT="1" ;;
-    -s|--side-by-side) SIDE_BY_SIDE="1" ;;
+USE_CHECKOUT=0
+SIDE_BY_SIDE=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --checkout) USE_CHECKOUT=1 ;;
+    -s|--side-by-side) SIDE_BY_SIDE=1 ;;
     -h|--help) usage; exit 0 ;;
-    *) if [[ -z "$FILE" ]]; then FILE="$arg"; else usage; exit 1; fi ;;
+    --)
+      shift
+      if [[ -z "$FILE" && $# -eq 1 ]]; then FILE="$1"; else usage; exit 1; fi
+      break ;;
+    *) if [[ -z "$FILE" ]]; then FILE="$1"; else usage; exit 1; fi ;;
   esac
+  shift
 done
 if [[ -z "$FILE" ]]; then
   usage
   exit 1
 fi
-if [[ "$SIDE_BY_SIDE" == "1" ]] && ! command -v delta >/dev/null 2>&1; then
+if [[ "$SIDE_BY_SIDE" == 1 ]] && ! command -v delta >/dev/null 2>&1; then
   echo "fzcommits: side-by-side mode requires delta (https://github.com/dandavison/delta)." >&2
   exit 1
 fi
 
-# Check if the file has been modified since the last commit
-if [[ -n $(git diff --name-only HEAD -- "$FILE") ]]; then
-  echo "Error: $FILE has been modified since the most recent commit."
-  echo "Please stash or commit your changes before using this function."
-  exit 1
-fi
-
-# Save the current HEAD commit hash
-headCommit=$(git rev-parse HEAD)
-restore_cmd="git restore --source={1} --worktree -- \"$FILE\""
-unified_preview="($restore_cmd) && (git diff {1}^ -- \"$FILE\" | pygmentize -l diff)"
-side_preview="($restore_cmd) && (git diff --color=always {1}^ -- \"$FILE\" | delta --side-by-side --line-numbers --width \$FZF_PREVIEW_COLUMNS --paging=never)"
-if [[ "$SIDE_BY_SIDE" == "1" ]]; then
-  initial_preview="$side_preview"; initial_label="side-by-side"
-else
-  initial_preview="$unified_preview"; initial_label="unified"
-fi
-# fzf exports the current preview label to transform actions, so use it as the toggle state.
-export FZC_UNIFIED_PREVIEW="$unified_preview" FZC_SIDE_PREVIEW="$side_preview"
-toggle='if [ "$FZF_PREVIEW_LABEL" = " side-by-side " ]; then printf "change-preview-label[ unified ]+change-preview[%s]" "$FZC_UNIFIED_PREVIEW"; else printf "change-preview-label[ side-by-side ]+change-preview[%s]" "$FZC_SIDE_PREVIEW"; fi'
-commitHash=$("$HELPERS/listCommitsThatAffectFile" "$FILE" | \
-  fzf --wrap --no-mouse \
-      --preview "$initial_preview" \
-      --preview-label " $initial_label " \
-      --header "ctrl-s: toggle side-by-side" \
-      --bind "ctrl-s:transform:$toggle" \
-      --bind alt-up:preview-up,alt-down:preview-down  | cut -d' ' -f1)
-
-if [[ -n "$commitHash" ]]; then
-  if [[ "$USE_CHECKOUT" == "1" ]]; then
-    git restore --source="$commitHash" --worktree -- "$FILE"
-    echo "Checked out commit: $commitHash for file: $FILE"
-  else
-    git restore --source="$headCommit" --worktree -- "$FILE"
-    git show "$commitHash:./$FILE" | pygmentize -g
+repo_root=$(git rev-parse --show-toplevel) || exit 1
+if [[ "$FILE" == /* ]]; then
+  if [[ "$FILE" != "$repo_root/"* ]]; then
+    echo "fzcommits: file must be inside the repository" >&2
+    exit 1
   fi
-  exit 0
+  cd "$repo_root" || exit 1
+  FILE="${FILE#"$repo_root/"}"
+fi
+export FZC_FILE="$FILE" FZC_SELF="$SCRIPT_DIR/$(basename "$0")"
+export GIT_LITERAL_PATHSPECS=1
+
+initial_label=unified
+[[ "$SIDE_BY_SIDE" == 1 ]] && initial_label=side-by-side
+open_stay_key=alt-enter
+if printf 'x\n' | fzf --filter x --bind 'ctrl-enter:execute-silent(true)' >/dev/null 2>&1; then
+  open_stay_key=ctrl-enter
+fi
+enter_label='open file'
+[[ "$USE_CHECKOUT" == 1 ]] && enter_label='checkout file'
+
+commit=$( "$SCRIPT_DIR/helpers/listCommitsThatAffectFile" "$FILE" |
+  fzf --wrap --no-mouse --no-multi \
+    --preview "\"\$FZC_SELF\" --preview $initial_label {1}" \
+    --preview-label " $initial_label " \
+    --header "enter: $enter_label · $open_stay_key: open+stay · ctrl-d: code --diff · ctrl-s: toggle side-by-side" \
+    --bind 'ctrl-s:transform("$FZC_SELF" --toggle-preview)' \
+    --bind "$open_stay_key:execute(\"\$FZC_SELF\" --open file {1})" \
+    --bind 'ctrl-d:execute("$FZC_SELF" --open diff {1})' \
+    --bind enter:accept,alt-up:preview-up,alt-down:preview-down
+) || exit $?
+[[ -n "$commit" ]] || exit 1
+commit=${commit%% *}
+
+if [[ "$USE_CHECKOUT" == 1 ]]; then
+  if ! git diff --quiet -- "$FILE" || ! git diff --cached --quiet -- "$FILE" ||
+    { [[ -e "$FILE" || -L "$FILE" ]] && ! git ls-files --error-unmatch -- "$FILE" >/dev/null 2>&1; }; then
+    echo "fzcommits: $FILE has local changes; refusing to overwrite them." >&2
+    exit 1
+  fi
+  git restore --source="$commit" --worktree -- "$FILE" || exit
+  echo "Checked out commit: $commit for file: $FILE"
 else
-  git restore --source="$headCommit" --worktree -- "$FILE"
-  echo "Restored $FILE to HEAD commit: $headCommit"
-  exit 1
+  open_commit file "$commit"
 fi
