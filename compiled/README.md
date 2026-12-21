@@ -79,9 +79,9 @@ A branch ancestry scan caches decoded commit parent lists across all branches. B
 
 The UI owns a screen stack, so drill-down and help require neither a new terminal process nor reconstructing the parent's picker state. The preview worker owns its own Gitoxide handle and shares an immutable comparison-summary cache with the UI repository handle. It processes the focused item first and opportunistically preloads neighboring items. New requests supersede queued work. A bounded LRU stores preview rows, and generation numbers prevent stale worktree results from being applied after a refresh. Committed previews survive view refreshes. Syntax parsing is performed by the worker, and only visible hunk source lines become owned syntax spans. The UI caches the current reflowed preview by width and diff mode, and draws only the visible physical rows during scrolling.
 
-There is no fzf, jq, bat, delta, Hunk, Python, or shell process in the default read/preview pipeline. The release binary on the development Mac is approximately 10 MB, including the compressed grammar collection, and links to OS-provided libraries.
+There is no fzf, jq, bat, delta, Hunk, Python, or shell process in the read/preview pipeline. The release binary on the development Mac is approximately 10 MB, including the compressed grammar collection, and links to OS-provided libraries.
 
-When Git's `core.fsmonitor` or `core.untrackedCache` is enabled, or when `FZ_FSMONITOR=1` / `FZ_UNTRACKED_CACHE=1` is set, dirty-file listing uses the Git executable so those caches apply. Git starts and reuses the fsmonitor daemon; the picker remains a normal CLI. Untracked files are listed with `git status -uall` when the untracked cache is enabled, because that is the Git command that reads the cache. Diff previews and the other read paths stay in-process.
+Dirty-file listing always uses Gitoxide's in-process status scan, regardless of `core.fsmonitor`, `core.untrackedCache`, `FZ_FSMONITOR`, or `FZ_UNTRACKED_CACHE`. The Unix-style pickers support Git's status caches separately.
 
 ## Current boundaries
 

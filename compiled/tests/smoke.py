@@ -131,6 +131,22 @@ def exercise(binary, root):
     (root / "base.txt").write_text("base\nnew content\n")
     (root / "scratch.txt").write_text("scratch\n")
 
+    # Git cache settings must never cause the compiled status scan to shell out.
+    mock_bin = root / ".git" / "mock-bin"
+    mock_bin.mkdir()
+    mock_git = mock_bin / "git"
+    mock_git.write_text("#!/bin/sh\nexit 97\n")
+    mock_git.chmod(0o755)
+    git("config", "core.fsmonitor", "true")
+    git("config", "core.untrackedCache", "true")
+    output = subprocess.check_output([binary, "__bench", "HEAD..HEAD"], cwd=root, env={
+        **os.environ, "PATH": str(mock_bin) + os.pathsep + os.environ["PATH"],
+        "FZ_FSMONITOR": "1", "FZ_UNTRACKED_CACHE": "1",
+    }).decode()
+    assert "dirty_count\t5\n" in output
+    git("config", "--unset", "core.fsmonitor")
+    git("config", "--unset", "core.untrackedCache")
+
     with Picker(binary, root, "gscode") as picker:
         picker.wait("preview · base.txt")
         picker.send(b"\x1b[B")
