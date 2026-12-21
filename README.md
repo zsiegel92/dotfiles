@@ -125,7 +125,7 @@ uv run --script "$DOTFILES_DIR/profile_pickers" --repo /path/to/large-repo
 uv run --script "$DOTFILES_DIR/profile_pickers" --repo /path/to/large-repo --suite pickers --json /tmp/picker-profile.json
 ```
 
-The default suite covers `gscode`, `gscode -b <base>`, `gscode -s -c <base>..HEAD`, `gbs`, `gbs -g`, `gbscode`, `gdn`, `gtree`, and `restack-cmds --no-push`. `<base>` is `main` when that ref exists, otherwise `master`, `origin/HEAD`, or `HEAD`. Use `--list` to see every scenario, `--suite all` to include `gsadd` and `fze`, `--timeout` for slow repositories, and `--impl compiled` or `--impl legacy` to measure one side. Progress lines go to stderr; the comparison table goes to stdout.
+The default suite covers `gscode`, `gscode -b <base>`, `gscode -s -c <base>..HEAD`, `gbs`, `gbs -g`, `gbscode`, `gdn`, `gtree`, and `restack-cmds --no-push`. `<base>` is `main` when that ref exists, otherwise `master`, `origin/HEAD`, or `HEAD`. Use `--list` to see every scenario, `--suite all` to include `gsadd` and `fze`, `--timeout` for slow repositories, and `--impl compiled` or `--impl legacy` to measure one side. Progress lines go to stderr; the comparison table goes to stdout. Successful commands that exit before opening a picker are reported as `empty` with elapsed time; readiness and settling times apply only to runs that opened a picker.
 
 The compiled tools' Git reads, fuzzy selection and preview rendering are in-process by default. Gitoxide provides Git access, and Syntactic provides TextMate highlighting. When fsmonitor or the untracked cache is enabled, dirty-file listing uses Git so those caches apply. Git mutations use the Git executable, editor and clipboard actions use `code` and `pbcopy`, and GitLab MR actions use `glab`.
 

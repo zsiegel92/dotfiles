@@ -14,6 +14,7 @@ report.
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
@@ -230,11 +231,11 @@ class PtySession:
             if query == b"\x1b[6n":
                 row = self.screen.cursor.y + 1
                 col = self.screen.cursor.x + 1
-                os.write(self.master, f"\x1b[{row};{col}R".encode())
+                self.send(f"\x1b[{row};{col}R".encode())
             elif query in {b"\x1b[c", b"\x1b[0c"}:
-                os.write(self.master, b"\x1b[?1;2c")
+                self.send(b"\x1b[?1;2c")
             else:
-                os.write(self.master, b"\x1b[>0;0;0c")
+                self.send(b"\x1b[>0;0;0c")
             index = found + len(query)
         tail = buf[index:]
         keep = 0
@@ -263,7 +264,14 @@ class PtySession:
         return "\n".join(self.screen.display)
 
     def send(self, data: bytes) -> None:
-        os.write(self.master, data)
+        if self.process.poll() is not None:
+            return
+        try:
+            os.write(self.master, data)
+        except OSError as error:
+            # The child can close the PTY between poll() and write().
+            if error.errno not in (errno.EIO, errno.ENXIO):
+                raise
 
     def close(self) -> None:
         if self.process.poll() is None:
@@ -297,6 +305,8 @@ def wait_until_settled(session: PtySession, quiet: float, timeout: float) -> boo
 
 def quit_session(session: PtySession, timeout: float) -> bool:
     deadline = time.monotonic() + timeout
+    if session.process.poll() is not None:
+        return True
     session.send(b"\x03")
     while time.monotonic() < deadline:
         session.drain(0.05)
@@ -324,27 +334,42 @@ def run_interactive(
     session = PtySession(argv, repo, env)
     try:
         if not wait_for_ready(session, markers, timeout):
-            status = "timeout" if session.process.poll() is None else "exited"
-            screen = session.text().strip()
+            exit_code = session.process.poll()
+            # Some commands (e.g. gsadd on a clean worktree) have nothing
+            # to present and intentionally return success before opening.
+            if exit_code is None:
+                status = "timeout"
+            elif exit_code == 0:
+                status = "empty"
+            else:
+                status = "error"
             return {
                 "status": status,
                 "ready_ms": None,
                 "settled_ms": None,
                 "quit_ms": None,
-                "exit_code": session.process.poll(),
-                "screen": screen[-2000:],
+                "elapsed_ms": round((time.monotonic() - started) * 1000, 3) if exit_code == 0 else None,
+                "exit_code": exit_code,
             }
         ready_ms = (time.monotonic() - started) * 1000
         settled = wait_until_settled(session, quiet, timeout)
         settled_ms = (time.monotonic() - started) * 1000 if settled else None
         quit_started = time.monotonic()
+        already_exited = session.process.poll()
         quit_ok = quit_session(session, min(10.0, timeout))
+        exit_code = session.process.poll()
+        if already_exited not in (None, 0):
+            status = "error"
+        elif settled and quit_ok and exit_code in (0, 1, 130, -2):
+            status = "ok"
+        else:
+            status = "incomplete"
         return {
-            "status": "ok" if settled and quit_ok else "incomplete",
+            "status": status,
             "ready_ms": round(ready_ms, 3),
             "settled_ms": None if settled_ms is None else round(settled_ms, 3),
             "quit_ms": round((time.monotonic() - quit_started) * 1000, 3),
-            "exit_code": session.process.poll(),
+            "exit_code": exit_code,
         }
     finally:
         session.close()
@@ -382,10 +407,13 @@ def run_batch(argv: list[str], repo: Path, env: dict[str, str], timeout: float) 
 
 def summarize_runs(kind: str, runs: list[dict]) -> dict:
     ok = [run for run in runs if run["status"] == "ok"]
+    empty = [run for run in runs if run["status"] == "empty"]
+    failure = next((run for run in runs if run["status"] not in ("ok", "empty")), None)
     summary = {
         "runs": len(runs),
         "ok": len(ok),
-        "status": "ok" if len(ok) == len(runs) else runs[-1]["status"],
+        "empty": len(empty),
+        "status": failure["status"] if failure else "ok" if ok else "empty",
     }
     if kind == "interactive":
         summary.update(
@@ -395,6 +423,7 @@ def summarize_runs(kind: str, runs: list[dict]) -> dict:
                     [run["settled_ms"] for run in ok if run["settled_ms"] is not None]
                 ),
                 "quit_ms": median([run["quit_ms"] for run in ok if run["quit_ms"] is not None]),
+                "elapsed_ms": median([run["elapsed_ms"] for run in empty]),
             }
         )
     else:
@@ -431,20 +460,15 @@ def print_table(report: dict) -> None:
         )
         if row.get("output_match") is False:
             print(f"{'':<16} output differs from the other implementation")
-        if row["status"] != "ok":
-            screen = next(
-                (
-                    sample.get("screen")
-                    for sample in reversed(row.get("samples", []))
-                    if sample.get("screen")
-                ),
-                "",
-            )
-            if screen:
-                preview = " | ".join(
-                    line.strip() for line in screen.splitlines() if line.strip()
-                )[:160]
-                print(f"{'':<16} last screen: {preview}")
+        if row["empty"]:
+            print(f"{'':<16} {row['empty']} run(s) exited successfully before opening a picker")
+        if row["status"] not in ("ok", "empty"):
+            exit_codes = [
+                sample.get("exit_code")
+                for sample in row["samples"]
+                if sample["status"] not in ("ok", "empty")
+            ]
+            print(f"{'':<16} failed exit codes: {exit_codes}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -556,7 +580,7 @@ def main() -> int:
     if args.json:
         args.json.write_text(json.dumps(report, indent=2) + "\n")
         print(f"\nwrote {args.json}")
-    failed = [row for row in report["results"] if row["status"] != "ok"]
+    failed = [row for row in report["results"] if row["status"] not in ("ok", "empty")]
     return 1 if failed else 0
 
 

@@ -98,6 +98,7 @@ cargo fmt --manifest-path compiled/Cargo.toml --check
 cargo clippy --manifest-path compiled/Cargo.toml -- -D warnings
 cargo build --release --manifest-path compiled/Cargo.toml
 uv run --script compiled/tests/smoke.py compiled/target/release/fz
+uv run --script compiled/tests/profile.py
 ```
 
 The smoke test uses a throwaway repository and a real PTY with a terminal parser. It exercises all ten commands, verifies returning from a nested picker, stages an untracked file, switches branches, and checks that restoring a dirty file is blocked. It verifies the gtree output and clipboard payload with a mock clipboard, checks actual PTY screen coordinates for layout changes, inspects ANSI foreground and background colors for syntax and diff rendering, and checks that typed query characters are highlighted in the picker list.

@@ -273,23 +273,15 @@ pub fn start(
             query,
             false,
         ),
-        "gsadd" => {
-            let original = require()?
-                .dirty()?
-                .into_iter()
-                .filter(|c| c.staged)
-                .map(|c| c.path)
-                .collect::<HashSet<_>>();
-            Screen::new(
-                Mode::Stage {
-                    original: original.clone(),
-                    selected: original,
-                },
-                "Stage changes".into(),
-                query,
-                false,
-            )
-        }
+        "gsadd" => Screen::new(
+            Mode::Stage {
+                original: HashSet::new(),
+                selected: HashSet::new(),
+            },
+            "Stage changes".into(),
+            query,
+            false,
+        ),
         "fze" => {
             let root = root.map(|p| cwd.join(p)).unwrap_or_else(|| {
                 repo.map(|r| r.root.clone())
@@ -341,6 +333,22 @@ pub fn start(
     let mut screen = screen;
     screen.placement = placement;
     screen.refresh(repo)?;
+    if let Mode::Stage { original, selected } = &mut screen.mode {
+        if screen.entries.is_empty() {
+            return Ok(None);
+        }
+        // The refreshed rows already carry staging status. Derive the initial
+        // selection from them rather than scanning the worktree twice.
+        *original = screen
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.item {
+                Item::Change(change) if change.staged => Some(change.path.clone()),
+                _ => None,
+            })
+            .collect();
+        *selected = original.clone();
+    }
     if let (Mode::Branches { branches, .. }, Some(name)) = (&screen.mode, initial) {
         if let Some(index) = screen.matches.iter().position(
             |&i| matches!(screen.entries[i].item,Item::Branch(b) if branches[b].name==name),

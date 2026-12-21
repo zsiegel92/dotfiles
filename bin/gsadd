@@ -31,7 +31,7 @@ for file in "${staged_files[@]}" "${changed_files[@]}"; do
     fi
 done
 
-[ "${#all_files[@]}" -gt 0 ] || return
+[ "${#all_files[@]}" -gt 0 ] || return 0
 
 picker_header=$("$HELPERS/fzf_wrap_header" --width-percent 50 --full-width-below 100 'tab: toggle, ctrl-a: select all, alt-enter/enter: apply, ctrl-c: cancel') || return
 

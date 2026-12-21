@@ -105,6 +105,8 @@ def exercise(binary, root):
     commit("b.txt", "beta\n")
     assert run("gdn").splitlines() == ["a.txt", "b.txt"]
     git("checkout", "main")
+    # Clean repositories have nothing to stage, and need no terminal.
+    assert run("gsadd") == ""
     assert "git merge --no-edit feature-a" in run("restack-cmds", "--no-push")
     tree = run("gtree")
     assert tree == "* main\n└─ feature-a\n   └─ feature-b\n"
