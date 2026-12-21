@@ -13,15 +13,14 @@ cargo build --release --manifest-path compiled/Cargo.toml
 ./compiled/target/release/fz fze --ref main
 ```
 
-The executable also recognizes the original command names when invoked through symlinks. To opt into the compiled versions for a shell session, create a directory of symlinks and put it first on PATH.
+The executable also recognizes the original command names when invoked through symlinks. After building, source the repository override to use those names in a shell:
 
 ```sh
-mkdir -p /tmp/fz-v0-bin
-for cmd in gscode gbs gbscode fze gdn fzcommits restack-cmds gsadd gtree gtreec; do
-  ln -sf "$PWD/compiled/target/release/fz" "/tmp/fz-v0-bin/$cmd"
-done
-export PATH="/tmp/fz-v0-bin:$PATH"
+source "$PWD/source_all"
+source "$PWD/source_compiled_dotfiles_overrides"
 ```
+
+Comment out the override line and open a new shell to return to the Unix-style commands. See the [root README](../README.md) for the same setup and for the `profile_pickers` comparison tool.
 
 ## Workflows
 
@@ -108,6 +107,10 @@ A small warm-process benchmark on the development Mac used this repository. Each
 | gdn | 8.52 ms | 3.76 ms |
 | restack-cmds --no-push | 82.63 ms | 4.93 ms |
 
-These numbers include process startup and are specific to this fixture. Interactive preview latency and memory use on large repositories remain to be measured.
+These numbers include process startup and are specific to this repository. To compare the Unix-style and compiled tools on another checkout, including a large multi-branch repository, run the profiler from the repository root. It invokes both implementations by absolute path, so a sourced override does not change the comparison:
+
+```sh
+uv run --script ../profile_pickers --repo /path/to/repo --json /tmp/picker-profile.json
+```
 
 See [BENCHMARKS.md](BENCHMARKS.md) for the measured backend and release-profile experiments.

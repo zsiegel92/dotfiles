@@ -1,0 +1,564 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["pyte==0.8.2"]
+# ///
+"""Compare the Unix-style pickers with the compiled fz commands.
+
+The profiler invokes both implementations by absolute path, so PATH overrides
+do not affect the comparison. Interactive commands run in a PTY. Batch commands
+are timed as ordinary processes. Repository contents are not written to the
+report.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import statistics
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+import pyte
+
+
+ROOT = Path(__file__).resolve().parent
+COMPILED_COMMANDS = (
+    "gscode",
+    "gbs",
+    "gbscode",
+    "fze",
+    "gdn",
+    "fzcommits",
+    "restack-cmds",
+    "gsadd",
+    "gtree",
+    "gtreec",
+)
+DEFAULT_SUITE = (
+    "gscode",
+    "gscode-main",
+    "gscode-side",
+    "gbs",
+    "gbs-tree",
+    "gbscode",
+    "gdn",
+    "gtree",
+    "restack-cmds",
+)
+def scenarios_for(base_ref: str) -> dict:
+    return {
+        "gscode": {"kind": "interactive", "args": ["gscode"], "ready": ("files>",)},
+        "gscode-main": {
+            "kind": "interactive",
+            "args": ["gscode", "-b", base_ref],
+            "ready": ("files>",),
+        },
+        "gscode-side": {
+            "kind": "interactive",
+            "args": ["gscode", "-s", "-c", f"{base_ref}..HEAD"],
+            "ready": ("files>",),
+        },
+        "gbs": {
+            "kind": "interactive",
+            "args": ["gbs"],
+            "ready": ("branches>", "enter: select branch"),
+        },
+        "gbs-tree": {
+            "kind": "interactive",
+            "args": ["gbs", "-g"],
+            "ready": ("branches>", "enter: select branch"),
+        },
+        "gbscode": {
+            "kind": "interactive",
+            "args": ["gbscode"],
+            "ready": ("branches>", "enter: select branch"),
+        },
+        "gsadd": {
+            "kind": "interactive",
+            "args": ["gsadd"],
+            "ready": ("files>", "tab: toggle"),
+        },
+        "fze": {"kind": "interactive", "args": ["fze"], "ready": ("files>", "name>")},
+        "gdn": {"kind": "batch", "args": ["gdn"]},
+        "gtree": {"kind": "batch", "args": ["gtree"]},
+        "restack-cmds": {"kind": "batch", "args": ["restack-cmds", "--no-push"]},
+    }
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(
+        ["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL
+    ).decode(errors="replace")
+
+
+def default_base_ref(repo: Path) -> str:
+    for candidate in ("main", "master"):
+        try:
+            git(repo, "rev-parse", "--verify", "--quiet", candidate)
+            return candidate
+        except subprocess.CalledProcessError:
+            continue
+    try:
+        remote_head = git(repo, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+        name = remote_head.strip().rsplit("/", 1)[-1]
+        if name:
+            return name
+    except subprocess.CalledProcessError:
+        pass
+    return "HEAD"
+
+
+def repo_inventory(repo: Path) -> dict:
+    git_dir = Path(git(repo, "rev-parse", "--git-dir").strip())
+    if not git_dir.is_absolute():
+        git_dir = repo / git_dir
+    objects = git(repo, "count-objects", "-vH")
+    size = next(
+        (
+            line.split(":", 1)[1].strip()
+            for line in objects.splitlines()
+            if line.startswith("size-pack:")
+        ),
+        "unknown",
+    )
+    dirty = git(repo, "status", "--porcelain=v1").splitlines()
+    branches = [
+        line for line in git(repo, "branch", "--list").splitlines() if line.strip()
+    ]
+    return {
+        "repo": str(repo),
+        "head": git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+        "base_ref": default_base_ref(repo),
+        "branches": len(branches),
+        "dirty_paths": len(dirty),
+        "pack_size": size,
+        "git_dir": str(git_dir),
+    }
+
+
+PTY_ROWS = 40
+PTY_COLS = 140
+TERMINAL_QUERIES = (
+    b"\x1b[6n",
+    b"\x1b[0c",
+    b"\x1b[c",
+    b"\x1b[>0c",
+    b"\x1b[>c",
+)
+
+
+def command_env(legacy: bool) -> dict[str, str]:
+    env = os.environ.copy()
+    env["TERM"] = "xterm-256color"
+    env["COLUMNS"] = str(PTY_COLS)
+    env["LINES"] = str(PTY_ROWS)
+    env["FZF_DEFAULT_OPTS"] = ""
+    env["FZF_DEFAULT_OPTS_FILE"] = ""
+    if legacy:
+        extra = [str(ROOT / "bin"), str(ROOT / "bin" / "aliases")]
+        env["PATH"] = os.pathsep.join(extra + [env.get("PATH", "")])
+    return env
+
+
+def attach_controlling_tty() -> None:
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
+def resolve_command(impl: str, args: list[str], compiled: Path) -> list[str]:
+    if impl == "compiled":
+        return [str(compiled), *args]
+    name, *rest = args
+    if name in {"gtree", "gtreec"}:
+        return [str(ROOT / "bin" / "aliases" / name), *rest]
+    return [str(ROOT / "bin" / name), *rest]
+
+
+def median(values: list[float]) -> float | None:
+    return round(statistics.median(values), 3) if values else None
+
+
+class PtySession:
+    def __init__(
+        self,
+        argv: list[str],
+        repo: Path,
+        env: dict[str, str],
+        size=(PTY_ROWS, PTY_COLS),
+    ):
+        self.master, slave = pty.openpty()
+        rows, cols = size
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        self.process = subprocess.Popen(
+            argv,
+            cwd=repo,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+            preexec_fn=attach_controlling_tty,
+        )
+        os.close(slave)
+        self.screen = pyte.Screen(cols, rows)
+        self.stream = pyte.ByteStream(self.screen)
+        self.last_output = time.monotonic()
+        self.query_tail = b""
+
+    def reply_to_queries(self, data: bytes) -> None:
+        buf = self.query_tail + data
+        self.query_tail = b""
+        index = 0
+        while index < len(buf):
+            match = None
+            for query in TERMINAL_QUERIES:
+                found = buf.find(query, index)
+                if found >= 0 and (match is None or found < match[0]):
+                    match = (found, query)
+            if match is None:
+                break
+            found, query = match
+            if query == b"\x1b[6n":
+                row = self.screen.cursor.y + 1
+                col = self.screen.cursor.x + 1
+                os.write(self.master, f"\x1b[{row};{col}R".encode())
+            elif query in {b"\x1b[c", b"\x1b[0c"}:
+                os.write(self.master, b"\x1b[?1;2c")
+            else:
+                os.write(self.master, b"\x1b[>0;0;0c")
+            index = found + len(query)
+        tail = buf[index:]
+        keep = 0
+        for query in TERMINAL_QUERIES:
+            for length in range(1, len(query)):
+                if tail.endswith(query[:length]):
+                    keep = max(keep, length)
+        self.query_tail = tail[-keep:] if keep else b""
+
+    def drain(self, timeout: float) -> bool:
+        ready, _, _ = select.select([self.master], [], [], timeout)
+        if not ready:
+            return False
+        try:
+            data = os.read(self.master, 65536)
+        except OSError:
+            return False
+        if not data:
+            return False
+        self.stream.feed(data)
+        self.reply_to_queries(data)
+        self.last_output = time.monotonic()
+        return True
+
+    def text(self) -> str:
+        return "\n".join(self.screen.display)
+
+    def send(self, data: bytes) -> None:
+        os.write(self.master, data)
+
+    def close(self) -> None:
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
+        os.close(self.master)
+
+
+def wait_for_ready(session: PtySession, markers: tuple[str, ...], timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if any(marker in session.text() for marker in markers):
+            return True
+        if session.process.poll() is not None:
+            session.drain(0)
+            return any(marker in session.text() for marker in markers)
+        session.drain(0.05)
+    return False
+
+
+def wait_until_settled(session: PtySession, quiet: float, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        session.drain(0.05)
+        if session.process.poll() is not None:
+            return True
+        if time.monotonic() - session.last_output >= quiet:
+            return True
+    return False
+
+
+def quit_session(session: PtySession, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    session.send(b"\x03")
+    while time.monotonic() < deadline:
+        session.drain(0.05)
+        if session.process.poll() is not None:
+            return True
+    session.send(b"\x03")
+    while time.monotonic() < deadline + 1:
+        session.drain(0.05)
+        if session.process.poll() is not None:
+            return True
+    session.process.kill()
+    session.process.wait()
+    return False
+
+
+def run_interactive(
+    argv: list[str],
+    repo: Path,
+    env: dict[str, str],
+    markers: tuple[str, ...],
+    timeout: float,
+    quiet: float,
+) -> dict:
+    started = time.monotonic()
+    session = PtySession(argv, repo, env)
+    try:
+        if not wait_for_ready(session, markers, timeout):
+            status = "timeout" if session.process.poll() is None else "exited"
+            screen = session.text().strip()
+            return {
+                "status": status,
+                "ready_ms": None,
+                "settled_ms": None,
+                "quit_ms": None,
+                "exit_code": session.process.poll(),
+                "screen": screen[-2000:],
+            }
+        ready_ms = (time.monotonic() - started) * 1000
+        settled = wait_until_settled(session, quiet, timeout)
+        settled_ms = (time.monotonic() - started) * 1000 if settled else None
+        quit_started = time.monotonic()
+        quit_ok = quit_session(session, min(10.0, timeout))
+        return {
+            "status": "ok" if settled and quit_ok else "incomplete",
+            "ready_ms": round(ready_ms, 3),
+            "settled_ms": None if settled_ms is None else round(settled_ms, 3),
+            "quit_ms": round((time.monotonic() - quit_started) * 1000, 3),
+            "exit_code": session.process.poll(),
+        }
+    finally:
+        session.close()
+
+
+def run_batch(argv: list[str], repo: Path, env: dict[str, str], timeout: float) -> dict:
+    started = time.monotonic()
+    try:
+        result = subprocess.run(
+            argv,
+            cwd=repo,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "status": "timeout",
+            "elapsed_ms": None,
+            "exit_code": None,
+            "stdout_bytes": 0,
+            "stdout_sha256": None,
+        }
+    elapsed_ms = (time.monotonic() - started) * 1000
+    digest = hashlib.sha256(result.stdout).hexdigest()
+    return {
+        "status": "ok" if result.returncode == 0 else "error",
+        "elapsed_ms": round(elapsed_ms, 3),
+        "exit_code": result.returncode,
+        "stdout_bytes": len(result.stdout),
+        "stdout_sha256": digest,
+    }
+
+
+def summarize_runs(kind: str, runs: list[dict]) -> dict:
+    ok = [run for run in runs if run["status"] == "ok"]
+    summary = {
+        "runs": len(runs),
+        "ok": len(ok),
+        "status": "ok" if len(ok) == len(runs) else runs[-1]["status"],
+    }
+    if kind == "interactive":
+        summary.update(
+            {
+                "ready_ms": median([run["ready_ms"] for run in ok if run["ready_ms"] is not None]),
+                "settled_ms": median(
+                    [run["settled_ms"] for run in ok if run["settled_ms"] is not None]
+                ),
+                "quit_ms": median([run["quit_ms"] for run in ok if run["quit_ms"] is not None]),
+            }
+        )
+    else:
+        summary.update(
+            {
+                "elapsed_ms": median(
+                    [run["elapsed_ms"] for run in ok if run["elapsed_ms"] is not None]
+                ),
+                "stdout_bytes": ok[-1]["stdout_bytes"] if ok else 0,
+                "stdout_sha256": ok[-1]["stdout_sha256"] if ok else None,
+            }
+        )
+    return summary
+
+
+def print_table(report: dict) -> None:
+    inventory = report["inventory"]
+    print(f"repo: {inventory['repo']}")
+    print(
+        "head: {head}  base: {base_ref}  branches: {branches}  dirty: {dirty_paths}  pack: {pack_size}".format(
+            **inventory
+        )
+    )
+    print()
+    print(
+        f"{'scenario':<16} {'impl':<10} {'status':<10} {'ready_ms':>10} {'settled_ms':>11} {'elapsed_ms':>11}"
+    )
+    for row in report["results"]:
+        print(
+            f"{row['scenario']:<16} {row['impl']:<10} {row['status']:<10} "
+            f"{'' if row.get('ready_ms') is None else row['ready_ms']:>10} "
+            f"{'' if row.get('settled_ms') is None else row['settled_ms']:>11} "
+            f"{'' if row.get('elapsed_ms') is None else row['elapsed_ms']:>11}"
+        )
+        if row.get("output_match") is False:
+            print(f"{'':<16} output differs from the other implementation")
+        if row["status"] != "ok":
+            screen = next(
+                (
+                    sample.get("screen")
+                    for sample in reversed(row.get("samples", []))
+                    if sample.get("screen")
+                ),
+                "",
+            )
+            if screen:
+                preview = " | ".join(
+                    line.strip() for line in screen.splitlines() if line.strip()
+                )[:160]
+                print(f"{'':<16} last screen: {preview}")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", type=Path, default=Path.cwd())
+    parser.add_argument(
+        "--compiled",
+        type=Path,
+        default=ROOT / "compiled" / "target" / "release" / "fz",
+    )
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--warmup", type=int, default=1)
+    parser.add_argument("--timeout", type=float, default=180)
+    parser.add_argument("--quiet", type=float, default=0.25)
+    parser.add_argument(
+        "--suite",
+        choices=("default", "pickers", "batch", "all"),
+        default="default",
+    )
+    parser.add_argument("--scenario", action="append", dest="scenarios")
+    parser.add_argument("--impl", choices=("both", "legacy", "compiled"), default="both")
+    parser.add_argument("--json", type=Path)
+    parser.add_argument("--list", action="store_true")
+    return parser.parse_args()
+
+
+def selected_scenarios(args: argparse.Namespace, scenarios: dict) -> list[str]:
+    if args.scenarios:
+        unknown = [name for name in args.scenarios if name not in scenarios]
+        if unknown:
+            raise SystemExit(f"unknown scenario: {', '.join(unknown)}")
+        return args.scenarios
+    if args.suite == "pickers":
+        return [name for name in DEFAULT_SUITE if scenarios[name]["kind"] == "interactive"]
+    if args.suite == "batch":
+        return [name for name in DEFAULT_SUITE if scenarios[name]["kind"] == "batch"]
+    if args.suite == "all":
+        return list(scenarios)
+    return list(DEFAULT_SUITE)
+
+
+def main() -> int:
+    args = parse_args()
+    if args.list:
+        for name, scenario in scenarios_for("main").items():
+            print(f"{name}\t{scenario['kind']}\t{' '.join(scenario['args'])}")
+        return 0
+    if args.runs < 1 or args.warmup < 0:
+        raise SystemExit("--runs must be positive and --warmup cannot be negative")
+
+    repo = args.repo.resolve()
+    compiled = args.compiled.resolve()
+    if not compiled.is_file():
+        raise SystemExit(f"compiled binary not found: {compiled}")
+    try:
+        git(repo, "rev-parse", "--show-toplevel")
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(f"not a Git repository: {repo}") from error
+
+    catalog = scenarios_for(default_base_ref(repo))
+    scenarios = selected_scenarios(args, catalog)
+    implementations = ("legacy", "compiled") if args.impl == "both" else (args.impl,)
+    report = {
+        "inventory": repo_inventory(repo),
+        "compiled": str(compiled),
+        "runs": args.runs,
+        "warmup": args.warmup,
+        "results": [],
+    }
+
+    for scenario_name in scenarios:
+        scenario = catalog[scenario_name]
+        pair = {}
+        for impl in implementations:
+            argv = resolve_command(impl, scenario["args"], compiled)
+            env = command_env(legacy=impl == "legacy")
+            print(f"running {scenario_name} {impl}...", file=sys.stderr, flush=True)
+            samples = []
+            for index in range(args.warmup + args.runs):
+                if scenario["kind"] == "interactive":
+                    sample = run_interactive(
+                        argv,
+                        repo,
+                        env,
+                        scenario["ready"],
+                        args.timeout,
+                        args.quiet,
+                    )
+                else:
+                    sample = run_batch(argv, repo, env, args.timeout)
+                if index >= args.warmup:
+                    samples.append(sample)
+            summary = summarize_runs(scenario["kind"], samples)
+            row = {"scenario": scenario_name, "impl": impl, **summary, "samples": samples}
+            pair[impl] = row
+            report["results"].append(row)
+        if (
+            scenario["kind"] == "batch"
+            and "legacy" in pair
+            and "compiled" in pair
+            and pair["legacy"].get("stdout_sha256")
+            and pair["compiled"].get("stdout_sha256")
+        ):
+            matched = pair["legacy"]["stdout_sha256"] == pair["compiled"]["stdout_sha256"]
+            pair["legacy"]["output_match"] = matched
+            pair["compiled"]["output_match"] = matched
+
+    print_table(report)
+    if args.json:
+        args.json.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"\nwrote {args.json}")
+    failed = [row for row in report["results"] if row["status"] != "ok"]
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

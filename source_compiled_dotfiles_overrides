@@ -1,0 +1,71 @@
+# Shadow the overlapping Unix-style commands with the compiled `fz` binary.
+# Source this after source_all from ~/.zshrc or ~/.bashrc:
+#   source ~/code/dotfiles/source_all
+#   source ~/code/dotfiles/source_compiled_dotfiles_overrides
+#
+# Comment out the second line and open a new shell to return to the Unix tools.
+# Other commands from source_all stay on PATH.
+if [ -n "${ZSH_VERSION:-}" ]; then
+  _compiled_overrides_root="${0:a:h}"
+elif [ -n "${BASH_VERSION:-}" ]; then
+  _compiled_overrides_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || return 1
+else
+  printf '%s\n' 'source_compiled_dotfiles_overrides requires Zsh or Bash' >&2
+  return 1
+fi
+
+if [ -z "${DOTFILES_DIR:-}" ]; then
+  DOTFILES_DIR="$_compiled_overrides_root"
+fi
+
+_compiled_overrides_release="$DOTFILES_DIR/compiled/target/release/fz"
+_compiled_overrides_bin="$DOTFILES_DIR/compiled/target/bin"
+
+if [ ! -x "$_compiled_overrides_release" ]; then
+  printf '%s\n' "compiled fz binary not found at $_compiled_overrides_release" >&2
+  printf '%s\n' "build it with: cargo build --release --locked --manifest-path \"$DOTFILES_DIR/compiled/Cargo.toml\"" >&2
+  unset _compiled_overrides_root _compiled_overrides_release _compiled_overrides_bin
+  return 1
+fi
+
+mkdir -p "$_compiled_overrides_bin" || {
+  unset _compiled_overrides_root _compiled_overrides_release _compiled_overrides_bin
+  return 1
+}
+
+for _compiled_overrides_cmd in gscode gbs gbscode fze gdn fzcommits restack-cmds gsadd gtree gtreec; do
+  ln -sfn ../release/fz "$_compiled_overrides_bin/$_compiled_overrides_cmd" || {
+    unset _compiled_overrides_root _compiled_overrides_release _compiled_overrides_bin _compiled_overrides_cmd
+    return 1
+  }
+done
+
+# Drop any previous override entries, then put the compiled commands first.
+_compiled_overrides_path=""
+_compiled_overrides_rest="$PATH:"
+while [ -n "$_compiled_overrides_rest" ]; do
+  _compiled_overrides_dir="${_compiled_overrides_rest%%:*}"
+  _compiled_overrides_rest="${_compiled_overrides_rest#*:}"
+  if [ -z "$_compiled_overrides_dir" ]; then
+    continue
+  fi
+  if [ "$_compiled_overrides_dir" = "$_compiled_overrides_bin" ] || [ "$_compiled_overrides_dir" = "$DOTFILES_DIR/compiled/target/release" ]; then
+    continue
+  fi
+  if [ -z "$_compiled_overrides_path" ]; then
+    _compiled_overrides_path="$_compiled_overrides_dir"
+  else
+    _compiled_overrides_path="$_compiled_overrides_path:$_compiled_overrides_dir"
+  fi
+done
+export PATH="$_compiled_overrides_bin:$DOTFILES_DIR/compiled/target/release:$_compiled_overrides_path"
+
+if [ -n "${BASH_VERSION:-}" ]; then
+  hash -r
+fi
+if [ -n "${ZSH_VERSION:-}" ]; then
+  rehash
+fi
+
+unset _compiled_overrides_root _compiled_overrides_release _compiled_overrides_bin
+unset _compiled_overrides_cmd _compiled_overrides_path _compiled_overrides_rest _compiled_overrides_dir

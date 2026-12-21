@@ -67,13 +67,7 @@ Build it with Rust 1.95 or newer and the platform linker. The Git and syntax-hig
 cargo build --release --locked --manifest-path "$DOTFILES_DIR/compiled/Cargo.toml"
 ```
 
-The executable is built at `compiled/target/release/fz`. Add the following line **after** the `source_all` line in your shell configuration.
-
-```sh
-export PATH="$DOTFILES_DIR/compiled/target/release:$PATH"
-```
-
-You can then use the new tools as subcommands alongside the original commands.
+The executable is built at `compiled/target/release/fz`. After sourcing `source_all`, you can run the compiled tools as `fz` subcommands:
 
 ```sh
 fz gscode
@@ -86,24 +80,29 @@ fz gsadd
 
 ### Use the original command names for the compiled tools
 
-If you want to invoke the compiled versions directly as `gscode`, `gbs`, etc., create symlinks to the single executable in a generated directory. Run this once after building.
+To make `gscode`, `gbs`, `gbscode` and the other overlapping commands resolve to the compiled binary, source [source_compiled_dotfiles_overrides](source_compiled_dotfiles_overrides) **after** `source_all`:
 
 ```sh
-mkdir -p "$DOTFILES_DIR/compiled/target/bin"
-for cmd in gscode gbs gbscode fze gdn fzcommits restack-cmds gsadd gtree gtreec; do
-  ln -sf ../release/fz "$DOTFILES_DIR/compiled/target/bin/$cmd"
-done
+source "$HOME/code/dotfiles/source_all"
+source "$HOME/code/dotfiles/source_compiled_dotfiles_overrides"
 ```
 
-Add this line to your shell configuration after sourcing `source_all`.
+The override script creates `compiled/target/bin` symlinks and puts that directory first on PATH. The ten compiled command names then run `fz`. Commands that exist only in the Unix toolkit, such as `fzpr`, stay available through `source_all`.
+
+Comment out the override line and open a new shell to return to the Unix-style tools. Use `command -v gscode` to see which implementation the current shell will run.
+
+Rebuild with the same Cargo command after updating the repository. The next sourced override refreshes the symlinks. If the release binary is missing, the override prints the build command and leaves PATH unchanged.
+
+### Profile the Unix and compiled tools
+
+[profile_pickers](profile_pickers) times both implementations against the same repository. It launches each command by absolute path, so a sourced override does not change the comparison. Interactive pickers run in a PTY; batch commands are timed as ordinary processes.
 
 ```sh
-export PATH="$DOTFILES_DIR/compiled/target/bin:$DOTFILES_DIR/compiled/target/release:$PATH"
+uv run --script "$DOTFILES_DIR/profile_pickers" --repo /path/to/large-repo
+uv run --script "$DOTFILES_DIR/profile_pickers" --repo /path/to/large-repo --suite pickers --json /tmp/picker-profile.json
 ```
 
-The generated command directory takes precedence over the regular scripts for those ten names. The other commands remain available through `source_all`. Use `command -v gscode` to check which version your shell will run.
-
-Rebuild with the same Cargo command after updating the repository. The symlinks will point at the updated binary. If you run `cargo clean`, recreate them after rebuilding.
+The default suite covers `gscode`, `gscode -b <base>`, `gscode -s -c <base>..HEAD`, `gbs`, `gbs -g`, `gbscode`, `gdn`, `gtree`, and `restack-cmds --no-push`. `<base>` is `main` when that ref exists, otherwise `master`, `origin/HEAD`, or `HEAD`. Use `--list` to see every scenario, `--suite all` to include `gsadd` and `fze`, `--timeout` for slow repositories, and `--impl compiled` or `--impl legacy` to measure one side. Progress lines go to stderr; the comparison table goes to stdout.
 
 The compiled tools' Git reads, fuzzy selection and preview rendering are in-process. Gitoxide provides Git access, and Syntactic provides TextMate highlighting. Git mutations use the Git executable, editor and clipboard actions use `code` and `pbcopy`, and GitLab MR actions use `glab`.
 
