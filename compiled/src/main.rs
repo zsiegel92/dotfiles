@@ -1,6 +1,7 @@
 mod actions;
 mod bench;
 mod cli;
+mod fuzzy;
 mod grammar_pack;
 mod highlight;
 mod preview;

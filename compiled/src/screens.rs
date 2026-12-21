@@ -1,5 +1,6 @@
 use crate::repo::Oid;
 use crate::{
+    fuzzy::Engine,
     preview::{clean, Preview},
     repo::{branch_tree, Branch, Change, Comparison, Repo, Source},
 };
@@ -493,11 +494,22 @@ impl Screen {
         self.refilter(repo);
         Ok(())
     }
+    pub fn match_query(&self) -> &str {
+        match &self.mode {
+            Mode::Changes {
+                content_mode: true,
+                filename_query,
+                ..
+            } => filename_query,
+            _ => &self.query,
+        }
+    }
+
     pub fn refilter(&mut self, repo: Option<&Repo>) {
-        use fuzzy_matcher::skim::SkimMatcherV2;
-        let matcher = SkimMatcherV2::default();
+        let mut engine = Engine::default();
         let content_cache = &mut self.content_cache;
-        self.matches = self
+        let rank = matches!(self.mode, Mode::Changes { .. } | Mode::History { .. });
+        let mut scored = self
             .entries
             .iter()
             .enumerate()
@@ -532,13 +544,13 @@ impl Screen {
                         }
                     }
                 }
-                if matches_query(&matcher, &entry.search, query) {
-                    Some(i)
-                } else {
-                    None
-                }
+                engine.score(&entry.search, query).map(|score| (i, score))
             })
-            .collect();
+            .collect::<Vec<_>>();
+        if rank && !self.match_query().is_empty() {
+            scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        }
+        self.matches = scored.into_iter().map(|(i, _)| i).collect();
         self.cursor = self.cursor.min(self.matches.len().saturating_sub(1));
         self.scroll = 0;
     }
@@ -608,50 +620,4 @@ pub fn explorer(root: PathBuf, current: PathBuf, source: Source) -> Screen {
         String::new(),
         false,
     )
-}
-
-fn matches_query(matcher: &fuzzy_matcher::skim::SkimMatcherV2, text: &str, query: &str) -> bool {
-    use fuzzy_matcher::FuzzyMatcher;
-    let mut groups = Vec::<Vec<&str>>::new();
-    let mut alternative = false;
-    for term in query.split_whitespace() {
-        if term == "|" {
-            alternative = true;
-        } else if alternative && !groups.is_empty() {
-            groups.last_mut().unwrap().push(term);
-            alternative = false;
-        } else {
-            groups.push(vec![term]);
-            alternative = false;
-        }
-    }
-    groups.iter().all(|group| {
-        group.iter().any(|term| {
-            let (negative, term) = term
-                .strip_prefix('!')
-                .map_or((false, *term), |rest| (true, rest));
-            let exact = term.starts_with('\'');
-            let term = term.strip_prefix('\'').unwrap_or(term);
-            let prefix = term.starts_with('^');
-            let term = term.strip_prefix('^').unwrap_or(term);
-            let suffix = term.ends_with('$');
-            let term = term.strip_suffix('$').unwrap_or(term);
-            let matched = if exact || prefix || suffix || negative {
-                let (text, term) = if term.chars().any(char::is_uppercase) {
-                    (text.to_owned(), term.to_owned())
-                } else {
-                    (text.to_lowercase(), term.to_lowercase())
-                };
-                match (prefix, suffix) {
-                    (true, true) => text == term,
-                    (true, false) => text.starts_with(&term),
-                    (false, true) => text.ends_with(&term),
-                    (false, false) => text.contains(&term),
-                }
-            } else {
-                matcher.fuzzy_match(text, term).is_some()
-            };
-            matched != negative
-        })
-    })
 }

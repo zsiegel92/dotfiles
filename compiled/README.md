@@ -48,17 +48,20 @@ In gscode, unified diffs put the complete picker (prompt, legend and results) to
 - Ctrl-J and Ctrl-K resize the picker.
 - `--layout auto|top|left` selects the initial placement.
 
-The shared terminal palette in `src/theme.rs` defines prompt, legend, status, line-count, border, selection and diff styles. The high-contrast syntax scope palette is configured in the same module. Interactive output explicitly enables ANSI colors, like the original forced-color previews. The terminal still controls the font.
+The shared terminal palette in `src/theme.rs` defines prompt, legend, status, line-count, border, selection, match-highlight and diff styles. The high-contrast syntax scope palette is configured in the same module. Interactive output explicitly enables ANSI colors, like the original forced-color previews. The terminal still controls the font.
+
+Typing in the search bar highlights the matched characters in the picker list. `gscode` and `fzcommits` rank matches by Nucleo's fzf-compatible score. Branch, explorer, and staging lists keep their original order, matching the `--no-sort` behavior of those tools.
 
 Syntactic uses bundled VS Code-compatible TextMate grammars selected from the filename, extension or first line (including env-based shebangs such as `uv run --script`). Closely related grammars cover extensions such as TypeScript and Mojo when a dedicated grammar is unavailable. Both sides of a diff use syntax context from their own file version, including lines before the visible hunks. Unified and side-by-side modes share the same token colors. Additions and removals get distinct foreground markers and background colors while preserving the token colors.
 
 ## Architecture
 
-Rust gives us ownership of the repository data, the terminal event loop, and the preview display. Gitoxide provides object storage, index and worktree reads, revision resolution and tree walking; Imara Diff computes line changes. Ratatui and Crossterm provide terminal rendering and input. SkimMatcher supplies fuzzy matching, with a small implementation of common fzf query operators. Syntactic supplies line-by-line TextMate parsing, with Rexty for regular expressions. A build script compresses the upstream grammar collection and generates its dependency index for lazy loading.
+Rust gives us ownership of the repository data, the terminal event loop, and the preview display. Gitoxide provides object storage, index and worktree reads, revision resolution and tree walking; Imara Diff computes line changes. Ratatui and Crossterm provide terminal rendering and input. Nucleo supplies fzf-compatible fuzzy matching, ranking, and the character indices used to highlight matches in the picker list. Syntactic supplies line-by-line TextMate parsing, with Rexty for regular expressions. A build script compresses the upstream grammar collection and generates its dependency index for lazy loading.
 
 ```
 cli.rs                     command flags and initial screen construction
 repo.rs                    typed Git sources, comparisons, ancestry and history
+fuzzy.rs                   fzf-style query parsing, scoring and match indices
 screens.rs                 typed entries, screen modes, filtering and navigation data
 actions.rs                 keyboard handlers and external app integration
 preview.rs                 background preview worker, styled diff rows and wrapping
@@ -83,7 +86,7 @@ There is no fzf, jq, bat, delta, Hunk, Python, or shell process in the read/prev
 
 - Git mutations (checkout, stage/reset, and restore) use the existing Git executable. This deliberately retains Git's handling of checkout safety, index locking, clean filters, hooks, and unusual worktrees while the native read path is exercised. Replacing these calls safely is a remaining part of full integration. Staging multiple operations still has the same separate reset/add failure boundary as the legacy tool.
 - VS Code, pbcopy, and glab remain external application integrations. Snapshots written for editors have unique temporary directories and are retained because VS Code can read them after the picker exits.
-- Preview rendering has syntax highlighting, diff backgrounds, side-by-side pairing, line-numbered file previews, and physical-row wrapping. Exact delta/Hunk rendering, richer changeset navigation, fzf's full extended-query grammar and custom fzf options are future parity work. The branch graph renderer uses native commit lanes and branch tips, with simplified connector rendering.
+- Preview rendering has syntax highlighting, diff backgrounds, side-by-side pairing, line-numbered file previews, and physical-row wrapping. Exact delta/Hunk rendering, richer changeset navigation, and custom fzf options remain future work. Query matching supports fzf's common operators (`'`, `^`, `$`, `!`, and `|`) and highlights matched characters. The branch graph renderer uses native commit lanes and branch tips, with simplified connector rendering.
 - Initial list generation, large history/date scans and the first content search still execute synchronously. Previews run asynchronously with a loading indicator and adjacent-item prefetch. Large repositories need further profiling, bounded preview memory by byte size, cancellable list loading, and more granular cache invalidation.
 - Gitoxide is a separate Git implementation. Test additional repository formats, shallow/partial repositories, worktree changes during a session, renames, binary files, submodules, and special filenames before retiring the existing commands.
 
@@ -96,14 +99,14 @@ cargo build --release --manifest-path compiled/Cargo.toml
 uv run --script compiled/tests/smoke.py compiled/target/release/fz
 ```
 
-The smoke test uses a throwaway repository and a real PTY with a terminal parser. It exercises all ten commands, verifies returning from a nested picker, stages an untracked file, switches branches, and checks that restoring a dirty file is blocked. It verifies the gtree output and clipboard payload with a mock clipboard, checks actual PTY screen coordinates for layout changes, and inspects ANSI foreground and background colors for syntax and diff rendering.
+The smoke test uses a throwaway repository and a real PTY with a terminal parser. It exercises all ten commands, verifies returning from a nested picker, stages an untracked file, switches branches, and checks that restoring a dirty file is blocked. It verifies the gtree output and clipboard payload with a mock clipboard, checks actual PTY screen coordinates for layout changes, inspects ANSI foreground and background colors for syntax and diff rendering, and checks that typed query characters are highlighted in the picker list.
 
-A small warm-process benchmark on the development Mac used a fixture with 21 commits and 20 stacked branches. Each command was run seven times after one warm-up. Both output pairs matched exactly.
+A small warm-process benchmark on the development Mac used this repository. Each command was run seven times after one warm-up. Both output pairs matched exactly.
 
 | Command | Legacy median | Compiled median |
 | --- | ---: | ---: |
-| gdn | 8.44 ms | 5.59 ms |
-| restack-cmds --no-push | 83.41 ms | 5.13 ms |
+| gdn | 8.52 ms | 3.76 ms |
+| restack-cmds --no-push | 82.63 ms | 4.93 ms |
 
 These numbers include process startup and are specific to this fixture. Interactive preview latency and memory use on large repositories remain to be measured.
 

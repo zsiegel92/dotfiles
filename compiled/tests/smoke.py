@@ -160,6 +160,17 @@ def exercise(binary, root):
         assert keyword.bg == string.bg != "default"
         x, y = picker.position("(M) sample.py")
         assert picker.screen.buffer[y][x + 1].fg != picker.screen.buffer[y][x + 4].fg
+        picker.send(b"\x15")  # Ctrl-U: clear the filename query
+        picker.send(b"smp")
+        picker.wait("files> smp")
+        picker.wait("(M) sample.py")
+        x, y = picker.position("(M) sample.py")
+        matched = picker.screen.buffer[y][x + 4]
+        skipped = picker.screen.buffer[y][x + 5]
+        assert matched.fg != skipped.fg
+        picker.send(b"\x15")
+        picker.send(b"sample.py")
+        picker.wait('return "new"')
         x, y = picker.position("enter: code")
         assert picker.screen.buffer[y][x].fg != picker.screen.buffer[y][x + len("enter: ")].fg
         x, y = picker.position('return "old"')

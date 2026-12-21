@@ -12,6 +12,7 @@ pub const MODIFIED: Color = Color::Rgb(222, 187, 125);
 pub const ADD_BACKGROUND: Color = Color::Rgb(31, 47, 40);
 pub const REMOVE_BACKGROUND: Color = Color::Rgb(54, 37, 45);
 pub const DIFF_TEXT: Color = Color::Rgb(213, 224, 231);
+pub const MATCH: Color = Color::Rgb(255, 214, 102);
 
 pub fn accent() -> Style {
     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
@@ -24,6 +25,9 @@ pub fn border() -> Style {
 }
 pub fn selection() -> Style {
     Style::default().bg(SELECTION).add_modifier(Modifier::BOLD)
+}
+pub fn matched() -> Style {
+    Style::default().fg(MATCH).add_modifier(Modifier::BOLD)
 }
 pub fn status(status: char) -> Style {
     Style::default().fg(match status {

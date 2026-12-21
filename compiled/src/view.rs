@@ -1,5 +1,6 @@
 //! Layout and drawing for the shared picker, separate from the event loop.
 use crate::{
+    fuzzy::Engine,
     screens::{Entry, Item, Mode, Placement, Screen},
     theme,
 };
@@ -131,7 +132,7 @@ fn legend_lines(header: &str, width: u16) -> Vec<Line<'static>> {
     lines
 }
 
-fn entry_line(entry: &Entry, mode: &Mode) -> Line<'static> {
+fn entry_line(entry: &Entry, mode: &Mode, indices: &[u32]) -> Line<'static> {
     let mut spans = match &entry.item {
         Item::Change(change) => theme::change_spans(
             change.status,
@@ -171,6 +172,58 @@ fn entry_line(entry: &Entry, mode: &Mode) -> Line<'static> {
                 ),
             ],
         );
+    }
+    highlight_matches(Line::from(spans), &entry.search, indices)
+}
+
+fn highlight_matches(line: Line<'static>, search: &str, indices: &[u32]) -> Line<'static> {
+    if indices.is_empty() || search.is_empty() {
+        return line;
+    }
+    let text = line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>();
+    let Some(start) = text.find(search) else {
+        return line;
+    };
+    let start_chars = text[..start].chars().count();
+    let marked = indices
+        .iter()
+        .map(|index| start_chars + *index as usize)
+        .collect::<std::collections::HashSet<_>>();
+    let mut spans = Vec::new();
+    let mut char_index = 0;
+    for span in line.spans {
+        let mut current = String::new();
+        let mut current_mark = None;
+        for ch in span.content.chars() {
+            let mark = marked.contains(&char_index);
+            if current_mark.is_some_and(|prev| prev != mark) {
+                spans.push(Span::styled(
+                    std::mem::take(&mut current),
+                    if current_mark == Some(true) {
+                        span.style.patch(theme::matched())
+                    } else {
+                        span.style
+                    },
+                ));
+            }
+            current_mark = Some(mark);
+            current.push(ch);
+            char_index += 1;
+        }
+        if !current.is_empty() {
+            spans.push(Span::styled(
+                current,
+                if current_mark == Some(true) {
+                    span.style.patch(theme::matched())
+                } else {
+                    span.style
+                },
+            ));
+        }
     }
     Line::from(spans)
 }
@@ -213,12 +266,18 @@ fn draw_selector(frame: &mut Frame, screen: &Screen, area: Rect) {
     let visible = parts[2].height as usize;
     if visible != 0 {
         let offset = screen.cursor.saturating_sub(visible.saturating_sub(1));
+        let mut engine = Engine::default();
+        let query = screen.match_query();
         let list = screen
             .matches
             .iter()
             .skip(offset)
             .take(visible)
-            .map(|&i| ListItem::new(entry_line(&screen.entries[i], &screen.mode)))
+            .map(|&i| {
+                let entry = &screen.entries[i];
+                let indices = engine.indices(&entry.search, query).unwrap_or_default();
+                ListItem::new(entry_line(entry, &screen.mode, &indices))
+            })
             .collect::<Vec<_>>();
         let mut state = ListState::default().with_selected(
             (!screen.matches.is_empty()).then_some(screen.cursor.saturating_sub(offset)),
