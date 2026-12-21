@@ -1,10 +1,14 @@
-# Shadow the overlapping Unix-style commands with the compiled `fz` binary.
+# Keep the same command names as source_all, but run the compiled fz binary
+# for the overlapping tools: gscode, gbs, gbscode, fze, gdn, fzcommits,
+# restack-cmds, gsadd, gtree, and gtreec.
 # Source this after source_all from ~/.zshrc or ~/.bashrc:
 #   source ~/code/dotfiles/source_all
 #   source ~/code/dotfiles/source_compiled_dotfiles_overrides
 #
-# Comment out the second line and open a new shell to return to the Unix tools.
-# Other commands from source_all stay on PATH.
+# With only the first line, those names run the Unix-style tools.
+# With both lines, those same names run the compiled tools.
+# Comment out the second line and open a new shell to switch back.
+# Commands that exist only in the Unix toolkit stay on PATH either way.
 if [ -n "${ZSH_VERSION:-}" ]; then
   _compiled_overrides_root="${0:a:h}"
 elif [ -n "${BASH_VERSION:-}" ]; then

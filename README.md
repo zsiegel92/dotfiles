@@ -80,16 +80,16 @@ fz gsadd
 
 ### Use the original command names for the compiled tools
 
-To make `gscode`, `gbs`, `gbscode` and the other overlapping commands resolve to the compiled binary, source [source_compiled_dotfiles_overrides](source_compiled_dotfiles_overrides) **after** `source_all`:
+`source_all` already puts the Unix-style tools on PATH under names such as `gscode`, `gbs`, `gbscode`, and `fze`. To keep those same names and run the compiled implementation instead, source [source_compiled_dotfiles_overrides](source_compiled_dotfiles_overrides) **after** `source_all`:
 
 ```sh
 source "$HOME/code/dotfiles/source_all"
 source "$HOME/code/dotfiles/source_compiled_dotfiles_overrides"
 ```
 
-The override script creates `compiled/target/bin` symlinks and puts that directory first on PATH. The ten compiled command names then run `fz`. Commands that exist only in the Unix toolkit, such as `fzpr`, stay available through `source_all`.
+With only the first line, `gscode`, `gbs`, `gbscode`, `fze`, `gdn`, `fzcommits`, `restack-cmds`, `gsadd`, `gtree`, and `gtreec` run the Unix-style tools. With both lines, those same names run the compiled binary. Commands that exist only in the Unix toolkit, such as `fzpr`, stay available either way.
 
-Comment out the override line and open a new shell to return to the Unix-style tools. Use `command -v gscode` to see which implementation the current shell will run.
+The override script creates `compiled/target/bin` symlinks and puts that directory first on PATH. Comment out the override line and open a new shell to return to the Unix-style tools. Use `command -v gscode` to see which implementation the current shell will run.
 
 Rebuild with the same Cargo command after updating the repository. The next sourced override refreshes the symlinks. If the release binary is missing, the override prints the build command and leaves PATH unchanged.
 

@@ -13,7 +13,7 @@ cargo build --release --manifest-path compiled/Cargo.toml
 ./compiled/target/release/fz fze --ref main
 ```
 
-The executable also recognizes the original command names when invoked through symlinks. After building, source the repository override to use those names in a shell:
+The executable also recognizes the original command names when invoked through symlinks. After building, `source_all` still provides the Unix-style tools under those names. Source the override after `source_all` to keep the same names and run the compiled implementation instead:
 
 ```sh
 source "$PWD/source_all"
