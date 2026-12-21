@@ -129,6 +129,23 @@ def exercise(binary, root):
     (root / "base.txt").write_text("base\nnew content\n")
     (root / "scratch.txt").write_text("scratch\n")
 
+    with Picker(binary, root, "gscode") as picker:
+        picker.wait("preview · base.txt")
+        picker.send(b"\x1b[B")
+        picker.wait("preview · multiline.py")
+        picker.send(b"\x1b\x1b[A")  # iTerm Option-Up: jump to last
+        picker.wait("preview · uv-script")
+        picker.send(b"\x1b[B")
+        picker.wait("preview · uv-script")
+        picker.send(b"\x1b\x1b[B")  # iTerm Option-Down: jump to first
+        picker.wait("preview · base.txt")
+        picker.send(b"\x1b[1;3A")  # xterm Option-Up
+        picker.wait("preview · uv-script")
+        picker.send(b"\x1b[1;9B")  # Meta/Super Option-Down
+        picker.wait("preview · base.txt")
+        picker.send(b"\x03")
+        picker.close()
+
     with Picker(binary, root, "gbscode", "feature-a") as picker:
         picker.wait("feature-a")
         picker.send(b"\r")

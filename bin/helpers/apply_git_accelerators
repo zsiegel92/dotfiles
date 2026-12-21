@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Print export statements that enable Git's fsmonitor and untracked cache.
+# Source the output from Bash or Zsh:
+#   eval "$(helpers/apply_git_accelerators)"
+#
+# FZ_FSMONITOR and FZ_UNTRACKED_CACHE accept 1/true/yes/on.
+# Existing GIT_CONFIG_COUNT entries are preserved, and a key already present
+# in that list is left unchanged.
+
+set -o pipefail
+
+truthy() {
+    case "${1:-}" in
+        1|true|TRUE|yes|YES|on|ON) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+already_set() {
+    local key="$1" i=0 count="${GIT_CONFIG_COUNT:-0}"
+    while [ "$i" -lt "$count" ]; do
+        eval "current=\${GIT_CONFIG_KEY_$i:-}"
+        if [ "$current" = "$key" ]; then
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+count="${GIT_CONFIG_COUNT:-0}"
+
+append_config() {
+    local key="$1" value="$2"
+    if already_set "$key"; then
+        return
+    fi
+    printf 'export GIT_CONFIG_KEY_%s=%s\n' "$count" "$key"
+    printf 'export GIT_CONFIG_VALUE_%s=%s\n' "$count" "$value"
+    count=$((count + 1))
+}
+
+if truthy "${FZ_FSMONITOR:-}"; then
+    append_config core.fsmonitor true
+fi
+if truthy "${FZ_UNTRACKED_CACHE:-}"; then
+    append_config core.untrackedCache true
+fi
+
+printf 'export GIT_CONFIG_COUNT=%s\n' "$count"

@@ -22,6 +22,29 @@ The tools use Git, Bash, Zsh, Python and various CLI utilities. On macOS, Homebr
 brew install git bash zsh python uv fzf bat git-delta ripgrep jq
 ```
 
+### Faster status on large repositories
+
+`gscode` and `gsadd` ask Git which files are dirty. Git can keep that scan cheap with two optional caches:
+
+- `core.fsmonitor` lets Git start its filesystem-monitor daemon and reuse it from later CLI invocations. The picker itself stays a normal command; Git owns the daemon.
+- `core.untrackedCache` stores untracked-directory metadata in the index so later `git status` scans can skip unchanged directories.
+
+Enable them in Git config, which both the Unix-style and compiled tools honor:
+
+```sh
+git config --global core.fsmonitor true
+git config --global core.untrackedCache true
+```
+
+Or set these in `~/.zshrc` / `~/.bashrc` for the current environment only:
+
+```sh
+export FZ_FSMONITOR=1
+export FZ_UNTRACKED_CACHE=1
+```
+
+`git diff` and `git ls-files` honor fsmonitor, so the Unix-style pickers use that daemon as soon as Git is configured. Git 2.49's `git ls-files --others` still walks the worktree even when the untracked cache is enabled, so those pickers list untracked files through `git status -uall` whenever `core.untrackedCache` or `FZ_UNTRACKED_CACHE` is on. `FZ_FSMONITOR` and `FZ_UNTRACKED_CACHE` make the pickers pass the matching Git config for that process. The compiled tools keep their in-process Gitoxide status scan by default, and switch dirty-file listing to Git when either accelerator is enabled.
+
 Some workflows need additional tools.
 
 - `hunk` for the interactive Hunk diff viewer.
@@ -104,6 +127,6 @@ uv run --script "$DOTFILES_DIR/profile_pickers" --repo /path/to/large-repo --sui
 
 The default suite covers `gscode`, `gscode -b <base>`, `gscode -s -c <base>..HEAD`, `gbs`, `gbs -g`, `gbscode`, `gdn`, `gtree`, and `restack-cmds --no-push`. `<base>` is `main` when that ref exists, otherwise `master`, `origin/HEAD`, or `HEAD`. Use `--list` to see every scenario, `--suite all` to include `gsadd` and `fze`, `--timeout` for slow repositories, and `--impl compiled` or `--impl legacy` to measure one side. Progress lines go to stderr; the comparison table goes to stdout.
 
-The compiled tools' Git reads, fuzzy selection and preview rendering are in-process. Gitoxide provides Git access, and Syntactic provides TextMate highlighting. Git mutations use the Git executable, editor and clipboard actions use `code` and `pbcopy`, and GitLab MR actions use `glab`.
+The compiled tools' Git reads, fuzzy selection and preview rendering are in-process by default. Gitoxide provides Git access, and Syntactic provides TextMate highlighting. When fsmonitor or the untracked cache is enabled, dirty-file listing uses Git so those caches apply. Git mutations use the Git executable, editor and clipboard actions use `code` and `pbcopy`, and GitLab MR actions use `glab`.
 
 See the [compiled tool README](compiled/README.md) for the complete command list, keyboard shortcuts, architecture, and current compatibility details.

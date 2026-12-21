@@ -65,4 +65,65 @@ impl<'a> TextDiff<'a> {
         }
         groups
     }
+
+    /// Git's default hunk heading: the nearest preceding line that does not
+    /// start with whitespace, searched backward from the first displayed line.
+    pub fn hunk_label(&self, hunk_start: u32) -> String {
+        let mut index = hunk_start as usize;
+        while index > 0 {
+            index -= 1;
+            let line = String::from_utf8_lossy(self.old[index]);
+            let line = line.trim_end_matches(['\r', '\n']);
+            if !line.is_empty() && !line.starts_with([' ', '\t']) {
+                return line.to_owned();
+            }
+        }
+        String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hunks_keep_three_context_lines_and_a_heading() {
+        let old = (1..=20)
+            .map(|i| format!("line {i:02} unchanged context\n"))
+            .collect::<String>()
+            + "def example():\n    return \"old\"\nafter\n";
+        let new = old.replace("return \"old\"", "return \"new\"");
+        let diff = TextDiff::new(old.as_bytes(), new.as_bytes()).unwrap();
+        let groups = diff.groups();
+        assert_eq!(groups.len(), 1);
+        let (_, old_range, _) = &groups[0];
+        assert_eq!(old_range.start, 18);
+        assert_eq!(
+            diff.hunk_label(old_range.start),
+            "line 18 unchanged context"
+        );
+        assert!(old_range.end < 24);
+    }
+
+    #[test]
+    fn replacement_hunk_ranges_stay_aligned() {
+        let old = (1..=20)
+            .map(|i| format!("line {i:02} unchanged context\n"))
+            .collect::<String>()
+            + "def example():\n    return \"old\"\nafter\n"
+            + &(1..=15)
+                .map(|i| format!("tail {i:02}\n"))
+                .collect::<String>();
+        let new = old.replace("return \"old\"", "return \"new\"");
+        let diff = TextDiff::new(old.as_bytes(), new.as_bytes()).unwrap();
+        let groups = diff.groups();
+        assert_eq!(groups.len(), 1);
+        let (edits, old_range, new_range) = &groups[0];
+        assert_eq!(old_range, new_range);
+        assert_eq!(diff.changes[edits.clone()].len(), 1);
+        let change = &diff.changes[edits.start];
+        assert_eq!(change.before.len(), 1);
+        assert_eq!(change.after.len(), 1);
+        assert_eq!(old_range.end - old_range.start, 7);
+    }
 }

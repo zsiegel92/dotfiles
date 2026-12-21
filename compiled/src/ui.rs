@@ -7,17 +7,131 @@ use crate::{
 };
 use anyhow::Result;
 use crossterm::{
-    event::{self, Event, KeyEventKind},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{
+    collections::VecDeque,
     io,
     num::NonZeroUsize,
     path::Path,
     time::{Duration, Instant},
 };
+
+const OPTION_LOOKAHEAD: Duration = Duration::from_millis(40);
+
+fn pressed_key(event: Event) -> Option<KeyEvent> {
+    match event {
+        Event::Key(key) if key.kind != KeyEventKind::Release => Some(key),
+        _ => None,
+    }
+}
+
+fn read_pressed_key(timeout: Duration) -> Result<Option<KeyEvent>> {
+    let started = Instant::now();
+    loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if !event::poll(remaining)? {
+            return Ok(None);
+        }
+        if let Some(key) = pressed_key(event::read()?) {
+            return Ok(Some(key));
+        }
+        if started.elapsed() >= timeout {
+            return Ok(None);
+        }
+    }
+}
+
+fn option_arrow(code: KeyCode, shift: bool) -> KeyEvent {
+    let mut modifiers = KeyModifiers::ALT;
+    if shift {
+        modifiers |= KeyModifiers::SHIFT;
+    }
+    KeyEvent::new(code, modifiers)
+}
+
+fn arrow_from_csi(sequence: &str) -> Option<KeyEvent> {
+    let (body, last) = sequence.split_at(sequence.len().saturating_sub(1));
+    let code = match last {
+        "A" => KeyCode::Up,
+        "B" => KeyCode::Down,
+        "C" => KeyCode::Right,
+        "D" => KeyCode::Left,
+        _ => return None,
+    };
+    match body {
+        "[" | "[1;3" | "[1;9" => Some(option_arrow(code, false)),
+        "[1;2" | "[1;4" | "[1;10" | "[1;12" => Some(option_arrow(code, true)),
+        _ => None,
+    }
+}
+
+fn translate_option_key(key: KeyEvent, pending: &mut VecDeque<KeyEvent>) -> Result<KeyEvent> {
+    if key.code != KeyCode::Esc {
+        return Ok(key);
+    }
+    // iTerm and some macOS terminals send Option-Up as ESC ESC [ A. Crossterm
+    // reports that as Esc, '[', 'A', which would otherwise leave the picker.
+    let Some(first) = read_pressed_key(OPTION_LOOKAHEAD)? else {
+        return Ok(key);
+    };
+    if matches!(
+        first.code,
+        KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
+    ) {
+        return Ok(option_arrow(
+            first.code,
+            first.modifiers.contains(KeyModifiers::SHIFT),
+        ));
+    }
+    if matches!(first.code, KeyCode::Char('O' | 'o')) {
+        if let Some(second) = read_pressed_key(OPTION_LOOKAHEAD)? {
+            if let KeyCode::Char(letter) = second.code {
+                if let Some(translated) = arrow_from_csi(&format!("[{letter}")) {
+                    return Ok(translated);
+                }
+            }
+            pending.push_back(first);
+            pending.push_back(second);
+            return Ok(key);
+        }
+        pending.push_back(first);
+        return Ok(key);
+    }
+    if first.code != KeyCode::Char('[') {
+        pending.push_back(first);
+        return Ok(key);
+    }
+    let mut sequence = String::from("[");
+    let mut looked = vec![first];
+    loop {
+        let Some(next) = read_pressed_key(OPTION_LOOKAHEAD)? else {
+            pending.extend(looked);
+            return Ok(key);
+        };
+        looked.push(next);
+        let KeyCode::Char(ch) = next.code else {
+            pending.extend(looked);
+            return Ok(key);
+        };
+        sequence.push(ch);
+        if ch.is_ascii_alphabetic() || ch == '~' {
+            if let Some(translated) = arrow_from_csi(&sequence) {
+                return Ok(translated);
+            }
+            pending.extend(looked);
+            return Ok(key);
+        }
+        if sequence.len() > 8 {
+            pending.extend(looked);
+            return Ok(key);
+        }
+    }
+}
+
 fn requested(screen: &Screen, repo: Option<&Repo>) -> Option<Preview> {
     let entry = screen.current()?;
     if let Mode::Changes {
@@ -55,6 +169,7 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
         let mut cache = lru::LruCache::new(NonZeroUsize::new(64).unwrap());
         let mut status = String::new();
         let mut redraw = true;
+        let mut pending_keys = VecDeque::new();
         let started = Instant::now();
         loop {
             let screen = stack.last_mut().unwrap();
@@ -132,18 +247,20 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
                     );
                 })?;
             }
-            if !event::poll(Duration::from_millis(50))? {
-                redraw = loading;
-                continue;
-            }
-            let event = event::read()?;
-            redraw = true;
-            let Event::Key(key) = event else {
-                continue;
+            let key = if let Some(key) = pending_keys.pop_front() {
+                key
+            } else {
+                if !event::poll(Duration::from_millis(50))? {
+                    redraw = loading;
+                    continue;
+                }
+                let Some(key) = pressed_key(event::read()?) else {
+                    continue;
+                };
+                key
             };
-            if key.kind == KeyEventKind::Release {
-                continue;
-            }
+            let key = translate_option_key(key, &mut pending_keys)?;
+            redraw = true;
             status.clear();
             if let Mode::Pager { changeset: false } = stack.last().unwrap().mode {
                 if let event::KeyCode::Char(direction @ ('n' | 'N')) = key.code {
@@ -155,7 +272,7 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
                             .filter(|(_, line)| {
                                 line.spans
                                     .first()
-                                    .is_some_and(|span| span.content.starts_with("@@"))
+                                    .is_some_and(|span| span.content.contains('┐'))
                             })
                             .map(|(i, _)| i);
                         if let Some(index) = if direction == 'n' {

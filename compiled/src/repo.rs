@@ -372,7 +372,164 @@ impl Repo {
         Ok(changes)
     }
 
+    fn env_enabled(name: &str) -> bool {
+        matches!(
+            std::env::var(name).ok().as_deref(),
+            Some("1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON")
+        )
+    }
+
+    fn config_enabled(&self, key: &str) -> bool {
+        let snapshot = self.git.config_snapshot();
+        if let Some(value) = snapshot.boolean(key) {
+            return value;
+        }
+        snapshot.string(key).is_some_and(|value| {
+            let value = value.to_str_lossy();
+            !value.is_empty() && !matches!(value.as_ref(), "false" | "no" | "off" | "0")
+        })
+    }
+
+    fn fsmonitor_enabled(&self) -> bool {
+        Self::env_enabled("FZ_FSMONITOR") || self.config_enabled("core.fsmonitor")
+    }
+
+    fn untracked_cache_enabled(&self) -> bool {
+        Self::env_enabled("FZ_UNTRACKED_CACHE") || self.config_enabled("core.untrackedCache")
+    }
+
+    fn use_git_status(&self) -> bool {
+        self.fsmonitor_enabled() || self.untracked_cache_enabled()
+    }
+
+    fn git_read(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let mut command = Command::new("git");
+        command.current_dir(&self.root);
+        if Self::env_enabled("FZ_FSMONITOR") {
+            command.args(["-c", "core.fsmonitor=true"]);
+        }
+        if Self::env_enabled("FZ_UNTRACKED_CACHE") {
+            command.args(["-c", "core.untrackedCache=true"]);
+        }
+        let output = command.args(args).output()?;
+        if !output.status.success() {
+            return Err(anyhow!(
+                "{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(output.stdout)
+    }
+
+    fn parse_name_status(output: &[u8]) -> Result<Vec<(PathBuf, char)>> {
+        let mut fields = output
+            .split(|byte| *byte == 0)
+            .filter(|field| !field.is_empty());
+        let mut changes = Vec::new();
+        while let Some(status) = fields.next() {
+            let path = fields
+                .next()
+                .context("git diff --name-status output ended early")?;
+            let code = *status.first().context("empty git status field")? as char;
+            changes.push((path_from_bytes(BStr::new(path)), code));
+        }
+        Ok(changes)
+    }
+
+    fn untracked_paths(&self) -> Result<Vec<PathBuf>> {
+        // Git 2.49's ls-files --others walks the worktree and does not read
+        // core.untrackedCache. git status -uall does, so use it when that
+        // cache is enabled.
+        if self.untracked_cache_enabled() {
+            return Self::parse_status_untracked(&self.git_read(&[
+                "-c",
+                "status.renames=false",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "-uall",
+            ])?);
+        }
+        Ok(self
+            .git_read(&["ls-files", "--others", "--exclude-standard", "-z"])?
+            .split(|byte| *byte == 0)
+            .filter(|field| !field.is_empty())
+            .map(|path| path_from_bytes(BStr::new(path)))
+            .collect())
+    }
+
+    fn parse_status_untracked(output: &[u8]) -> Result<Vec<PathBuf>> {
+        let mut fields = output.split(|byte| *byte == 0);
+        let mut paths = Vec::new();
+        while let Some(record) = fields.next() {
+            if record.is_empty() {
+                continue;
+            }
+            if record.len() < 4 || record[2] != b' ' {
+                return Err(anyhow!("unexpected git status --porcelain record"));
+            }
+            if matches!(record[0], b'R' | b'C') {
+                fields
+                    .next()
+                    .context("git status rename record ended early")?;
+            }
+            if record.starts_with(b"?? ") {
+                paths.push(path_from_bytes(BStr::new(&record[3..])));
+            }
+        }
+        Ok(paths)
+    }
+
+    fn git_status_changes(&self, include_staged: bool) -> Result<Vec<Change>> {
+        let mut changes = std::collections::BTreeMap::<PathBuf, Change>::new();
+        let mut record = |path: PathBuf, status: char, staged: bool| {
+            changes
+                .entry(path.clone())
+                .and_modify(|entry| {
+                    entry.staged |= staged;
+                    if status == 'U'
+                        || entry.status != 'U'
+                            && (status == 'D' || entry.status != 'D' && status == 'A')
+                    {
+                        entry.status = status;
+                    }
+                })
+                .or_insert(Change {
+                    path,
+                    status,
+                    staged,
+                    stats: None,
+                });
+        };
+        for (path, status) in Self::parse_name_status(&self.git_read(&[
+            "diff",
+            "--no-renames",
+            "--name-status",
+            "-z",
+        ])?)? {
+            record(path, status, false);
+        }
+        for path in self.untracked_paths()? {
+            record(path, 'A', false);
+        }
+        if include_staged {
+            for (path, status) in Self::parse_name_status(&self.git_read(&[
+                "diff",
+                "--cached",
+                "--no-renames",
+                "--name-status",
+                "-z",
+            ])?)? {
+                record(path, status, true);
+            }
+        }
+        Ok(changes.into_values().collect())
+    }
+
     fn status_changes(&self, include_staged: bool) -> Result<Vec<Change>> {
+        if self.use_git_status() {
+            return self.git_status_changes(include_staged);
+        }
         use gix::status::{index_worktree::iter::Summary, Item, UntrackedFiles};
         let platform = self
             .git
@@ -760,6 +917,24 @@ mod tests {
                 ("file.txt", 'M', Some((1, 1))),
                 ("untracked", 'A', Some((1, 0)))
             ]
+        );
+        let git_backed = repo.git_status_changes(false).unwrap();
+        assert_eq!(
+            git_backed
+                .iter()
+                .map(|c| (c.path.to_str().unwrap(), c.status))
+                .collect::<Vec<_>>(),
+            vec![("deleted", 'D'), ("file.txt", 'M'), ("untracked", 'A')]
+        );
+        git(root, &["config", "core.untrackedCache", "true"]);
+        let repo = Repo::discover(root).unwrap();
+        let cached = repo.git_status_changes(false).unwrap();
+        assert_eq!(
+            cached
+                .iter()
+                .map(|c| (c.path.to_str().unwrap(), c.status))
+                .collect::<Vec<_>>(),
+            vec![("deleted", 'D'), ("file.txt", 'M'), ("untracked", 'A')]
         );
         let all = repo.dirty().unwrap();
         assert_eq!(

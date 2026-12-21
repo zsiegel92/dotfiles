@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Print untracked, non-ignored files.
+# Usage: git_untracked_files [-z] [repo-root]
+#
+# Git 2.49's `ls-files --others` walks the worktree and does not read
+# core.untrackedCache. When that cache is enabled, list untracked files
+# through `git status -uall` so Git can reuse the index cache.
+
+set -o pipefail
+
+HELPERS="$(cd "$(dirname "$0")" && pwd)"
+eval "$("$HELPERS/apply_git_accelerators")"
+
+nul=0
+if [ "${1:-}" = "-z" ]; then
+    nul=1
+    shift
+fi
+
+repo_root=${1:-}
+if [ -z "$repo_root" ]; then
+    repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || exit
+fi
+
+truthy() {
+    case "${1:-}" in
+        1|true|TRUE|yes|YES|on|ON) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+untracked_cache_enabled() {
+    if truthy "${FZ_UNTRACKED_CACHE:-}"; then
+        return 0
+    fi
+    local value
+    value=$(git -C "$repo_root" config --get core.untrackedCache 2>/dev/null || true)
+    case "$value" in
+        ""|false|FALSE|no|NO|off|OFF|0) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+if untracked_cache_enabled; then
+    git -C "$repo_root" -c status.renames=false status --porcelain=v1 -z -uall |
+        while IFS= read -r -d '' record; do
+            case "$record" in
+                \?\?\ *)
+                    path=${record#???}
+                    if [ "$nul" -eq 1 ]; then
+                        printf '%s\0' "$path"
+                    else
+                        printf '%s\n' "$path"
+                    fi
+                    ;;
+                [RC]?[\ ]*)
+                    # Rename/copy records have a second NUL-separated path.
+                    IFS= read -r -d '' _ || true
+                    ;;
+            esac
+        done
+else
+    if [ "$nul" -eq 1 ]; then
+        git -C "$repo_root" ls-files --others --exclude-standard -z
+    else
+        git -C "$repo_root" ls-files --others --exclude-standard
+    fi
+fi

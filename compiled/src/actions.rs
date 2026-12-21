@@ -72,7 +72,8 @@ pub fn handle(
 ) -> Result<Action> {
     let require = || repo.context("repository required");
     let ctrl = key.modifiers.contains(M::CONTROL);
-    let alt = key.modifiers.contains(M::ALT);
+    // Some terminals report Option/Alt as Super or Meta, especially for arrows.
+    let alt = key.modifiers.intersects(M::ALT | M::SUPER | M::META);
     let shift = key.modifiers.contains(M::SHIFT);
     let ch = match key.code {
         K::Char(c) => c,

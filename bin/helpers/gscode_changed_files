@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Print modified (tracked) and untracked files, one per line, blank lines removed.
 HELPERS="$(cd "$(dirname "$0")" && pwd)"
+eval "$("$HELPERS/apply_git_accelerators")"
 repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || exit
 
 {
     git -C "$repo_root" diff --name-only
-    git -C "$repo_root" ls-files --others --exclude-standard
+    "$HELPERS/git_untracked_files" "$repo_root"
 } | "$HELPERS/git_paths_relative_to_cwd" | sed '/^$/d' | awk '!seen[$0]++'

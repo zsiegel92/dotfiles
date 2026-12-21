@@ -7,6 +7,7 @@
 HELPERS="$(cd "$(dirname "$0")" && pwd)/helpers"
 GPARENT="$(cd "$(dirname "$0")" && pwd)/gparent"
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+eval "$("$HELPERS/apply_git_accelerators")"
 
 usage() {
     cat <<'EOF'
