@@ -253,7 +253,7 @@ pub fn handle(
                             if !*committed_editor
                                 && *editor_left != Source::Empty
                                 && repo.blob(editor_left, &path)?.is_none()
-                                && repo.git.index()?.get_path(&path, 0).is_none()
+                                && !repo.tracked(&path)?
                             {
                                 code(&repo.root.join(&path))?;
                                 return Ok(Action::Stay);
@@ -430,9 +430,7 @@ pub fn handle(
                 let repo = require()?;
                 if ctrl && ch == 'd' {
                     let left = repo
-                        .git
-                        .find_commit(oid)?
-                        .parent_id(0)
+                        .parent(oid)?
                         .map(Source::Commit)
                         .unwrap_or(Source::Empty);
                     diff_editor(repo, &left, &Source::Commit(oid), path)?;
@@ -442,7 +440,7 @@ pub fn handle(
                     if *checkout && !alt && !ctrl {
                         if repo.dirty()?.iter().any(|c| c.path == *path)
                             || (std::fs::symlink_metadata(repo.root.join(&*path)).is_ok()
-                                && repo.git.index()?.get_path(path, 0).is_none())
+                                && !repo.tracked(path)?)
                         {
                             bail!("file has local changes; refusing to overwrite");
                         }

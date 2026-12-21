@@ -1,9 +1,9 @@
+use crate::repo::Oid;
 use crate::{
     preview::{clean, Preview},
     repo::{branch_tree, Branch, Change, Comparison, Repo, Source},
 };
 use anyhow::{anyhow, Result};
-use git2::Oid;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -344,16 +344,12 @@ impl Screen {
                     Source::Worktree => walk_fs(current, *recursive, &mut files)?,
                     _ => {
                         let repo = repo.ok_or_else(|| anyhow!("repository required"))?;
-                        let tree = repo.tree(source)?.unwrap();
                         let relative = current.strip_prefix(&repo.root)?;
-                        let tree = if relative.as_os_str().is_empty() {
-                            tree
-                        } else {
-                            tree.get_path(relative)?
-                                .to_object(&repo.git)?
-                                .peel_to_tree()?
-                        };
-                        walk_tree(&repo.git, &tree, current, *recursive, &mut files)?;
+                        files = repo
+                            .tree_entries(source, relative, *recursive)?
+                            .into_iter()
+                            .map(|(path, dir)| (current.join(path), dir))
+                            .collect();
                     }
                 }
                 files.sort_by_key(|(path, _)| path.to_string_lossy().to_lowercase());
@@ -403,18 +399,22 @@ impl Screen {
             }
             Mode::History { path, .. } => {
                 let repo = repo.ok_or_else(|| anyhow!("repository required"))?;
-                let mut walk = repo.git.revwalk()?;
-                walk.push_head()?;
-                walk.set_sorting(git2::Sort::TIME | git2::Sort::TOPOLOGICAL)?;
+                let walk = repo
+                    .git
+                    .rev_walk([repo.resolve("HEAD")?])
+                    .sorting(gix::revision::walk::Sorting::DateOrder)
+                    .all()?;
                 let mut signatures = HashMap::new();
-                for oid in walk {
-                    let oid = oid?;
-                    let commit = repo.git.find_commit(oid)?;
-                    if commit.parent_count() > 1 {
+                for info in walk {
+                    let info = info?;
+                    let oid = info.id;
+                    if info.parent_ids.len() > 1 {
                         continue;
                     }
-                    let left = commit
-                        .parent_id(0)
+                    let left = info
+                        .parent_ids
+                        .first()
+                        .copied()
                         .map(Source::Commit)
                         .unwrap_or(Source::Empty);
                     let comparison = Comparison {
@@ -437,19 +437,16 @@ impl Screen {
                     if current == previous {
                         continue;
                     }
-                    let date = chrono::DateTime::from_timestamp(commit.time().seconds(), 0)
-                        .and_then(|time| {
-                            chrono::FixedOffset::east_opt(commit.time().offset_minutes() * 60).map(
-                                |zone| time.with_timezone(&zone).format("%Y-%m-%d").to_string(),
-                            )
-                        })
-                        .unwrap_or_default();
+                    let commit = repo.git.find_commit(oid)?;
+                    let date = commit
+                        .time()?
+                        .format_or_unix(gix::date::time::format::SHORT);
                     let label = format!(
                         "{} {} {} {}",
                         &oid.to_string()[..12],
                         date,
-                        commit.author().name().unwrap_or(""),
-                        commit.summary().unwrap_or("")
+                        commit.author()?.name,
+                        commit.message()?.summary()
                     );
                     entries.push(Entry {
                         search: label.clone(),
@@ -573,27 +570,6 @@ fn walk_fs(dir: &Path, recursive: bool, out: &mut Vec<(PathBuf, bool)>) -> Resul
     }
     Ok(())
 }
-fn walk_tree(
-    git: &git2::Repository,
-    tree: &git2::Tree<'_>,
-    dir: &Path,
-    recursive: bool,
-    out: &mut Vec<(PathBuf, bool)>,
-) -> Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    for entry in tree.iter() {
-        let path = dir.join(std::ffi::OsStr::from_bytes(entry.name_bytes()));
-        let directory = entry.kind() == Some(git2::ObjectType::Tree);
-        if directory || entry.kind() == Some(git2::ObjectType::Blob) {
-            out.push((path.clone(), directory));
-            if recursive && directory {
-                walk_tree(git, &git.find_tree(entry.id())?, &path, true, out)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 pub fn change_screen(
     comparison: Comparison,
     editor_left: Source,

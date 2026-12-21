@@ -61,7 +61,7 @@ In the interactive pickers, the on-screen legend shows available shortcuts. In g
 
 The Rust implementation in [compiled/](compiled/) supports ten commands with a shared terminal UI, native Git reads, cached asynchronous previews and syntax-highlighted diffs.
 
-Build it with Rust 1.88 or newer and a C compiler (on macOS, the Xcode Command Line Tools provide the compiler). Build it after sourcing `source_all`.
+Build it with Rust 1.95 or newer and the platform linker. The Git and syntax-highlighting dependencies are pure Rust. Build it after sourcing `source_all`.
 
 ```sh
 cargo build --release --locked --manifest-path "$DOTFILES_DIR/compiled/Cargo.toml"
@@ -105,6 +105,6 @@ The generated command directory takes precedence over the regular scripts for th
 
 Rebuild with the same Cargo command after updating the repository. The symlinks will point at the updated binary. If you run `cargo clean`, recreate them after rebuilding.
 
-The compiled tools' Git reads, fuzzy selection and preview rendering are in-process. Git mutations use the Git executable, editor and clipboard actions use `code` and `pbcopy`, and GitLab MR actions use `glab`.
+The compiled tools' Git reads, fuzzy selection and preview rendering are in-process. Gitoxide provides Git access, and Syntactic provides TextMate highlighting. Git mutations use the Git executable, editor and clipboard actions use `code` and `pbcopy`, and GitLab MR actions use `glab`.
 
 See the [compiled tool README](compiled/README.md) for the complete command list, keyboard shortcuts, architecture, and current compatibility details.

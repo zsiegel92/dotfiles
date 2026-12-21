@@ -313,10 +313,7 @@ pub fn start(
                     Source::Worktree => !current.is_dir(),
                     _ => {
                         let repo = require()?;
-                        repo.tree(&source)?
-                            .unwrap()
-                            .get_path(current.strip_prefix(&repo.root)?)
-                            .map_or(true, |e| e.kind() != Some(git2::ObjectType::Tree))
+                        !repo.directory_exists(&source, current.strip_prefix(&repo.root)?)?
                     }
                 }
             {

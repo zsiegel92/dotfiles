@@ -92,73 +92,69 @@ fn diff_lines(
     path: &std::path::Path,
     comparison: &Comparison,
 ) -> Result<Vec<Row>> {
-    let diff = repo.diff(comparison, Some(path))?;
+    let (old, new) = repo.diff_blobs(comparison, path)?;
+    let Some(diff) = crate::text_diff::TextDiff::new(&old, &new) else {
+        return Ok(vec![Row::Text("Binary file".into())]);
+    };
+    let groups = diff.groups();
+    let old_ranges = groups
+        .iter()
+        .map(|(_, a, _)| a.start + 1..a.end + 1)
+        .collect();
+    let new_ranges = groups
+        .iter()
+        .map(|(_, _, b)| b.start + 1..b.end + 1)
+        .collect();
+    let old_styles = highlighter.hunks(path, &String::from_utf8_lossy(&old), old_ranges);
+    let new_styles = highlighter.hunks(path, &String::from_utf8_lossy(&new), new_ranges);
+    let styled = |styles: &HashMap<u32, CodeLine>, source: &[&[u8]], index: u32| {
+        styles.get(&(index + 1)).cloned().unwrap_or_else(|| {
+            highlight::plain(
+                String::from_utf8_lossy(source[index as usize]).trim_end_matches(['\r', '\n']),
+            )
+        })
+    };
     let mut rows = Vec::new();
-    for i in 0..diff.deltas().len() {
-        let Some(patch) = git2::Patch::from_diff(&diff, i)? else {
-            rows.push(Row::Text("Binary or mode change".into()));
-            continue;
-        };
-        // Load just enough parse context to reach the last hunk. Syntax in
-        // unchanged lines before a hunk can affect the changed lines.
-        let mut old_ranges = Vec::new();
-        let mut new_ranges = Vec::new();
-        for h in 0..patch.num_hunks() {
-            let (hunk, _) = patch.hunk(h)?;
-            old_ranges.push(hunk.old_start()..hunk.old_start() + hunk.old_lines());
-            new_ranges.push(hunk.new_start()..hunk.new_start() + hunk.new_lines());
+    for (edits, old_range, new_range) in groups {
+        rows.push(Row::Text(format!(
+            "@@ -{},{} +{},{} @@",
+            old_range.start + u32::from(!old_range.is_empty()),
+            old_range.len(),
+            new_range.start + u32::from(!new_range.is_empty()),
+            new_range.len()
+        )));
+        let (mut a, mut b) = (old_range.start, new_range.start);
+        for edit in &diff.changes[edits] {
+            while a < edit.before.start && b < edit.after.start {
+                rows.push(Row::Pair(
+                    styled(&old_styles, &diff.old, a),
+                    styled(&new_styles, &diff.new, b),
+                ));
+                a += 1;
+                b += 1;
+            }
+            for i in edit.before.clone() {
+                rows.push(Row::Removed(styled(&old_styles, &diff.old, i)));
+            }
+            for i in edit.after.clone() {
+                rows.push(Row::Added(styled(&new_styles, &diff.new, i)));
+            }
+            a = edit.before.end;
+            b = edit.after.end;
         }
-        let source_lines = |source, ranges: Vec<std::ops::Range<u32>>| {
-            if !ranges.iter().any(|range| !range.is_empty()) {
-                return HashMap::new();
-            }
-            repo.blob(source, path)
-                .ok()
-                .flatten()
-                .filter(|bytes| !bytes.contains(&0))
-                .map(|bytes| highlighter.hunks(path, &String::from_utf8_lossy(&bytes), ranges))
-                .unwrap_or_default()
-        };
-        let old = source_lines(&comparison.left, old_ranges);
-        let new = source_lines(&comparison.right, new_ranges);
-        for h in 0..patch.num_hunks() {
-            let (hunk, count) = patch.hunk(h)?;
-            rows.push(Row::Text(clean(
-                String::from_utf8_lossy(hunk.header()).trim_end(),
-            )));
-            for n in 0..count {
-                let line = patch.line_in_hunk(h, n)?;
-                let raw = String::from_utf8_lossy(line.content());
-                let text = highlight::clean_code(raw.trim_end_matches(['\r', '\n']));
-                let styled = |lines: &HashMap<u32, CodeLine>, number: Option<u32>| {
-                    number
-                        .and_then(|number| lines.get(&number))
-                        .filter(|spans| {
-                            spans
-                                .iter()
-                                .map(|span| span.content.as_ref())
-                                .collect::<String>()
-                                == text
-                        })
-                        .cloned()
-                        .unwrap_or_else(|| {
-                            highlighter
-                                .lines(path, &raw, 1)
-                                .into_iter()
-                                .next()
-                                .unwrap_or_else(|| highlight::plain(&text))
-                        })
-                };
-                rows.push(match line.origin() {
-                    '+' => Row::Added(styled(&new, line.new_lineno())),
-                    '-' => Row::Removed(styled(&old, line.old_lineno())),
-                    ' ' => Row::Pair(
-                        styled(&old, line.old_lineno()),
-                        styled(&new, line.new_lineno()),
-                    ),
-                    _ => Row::Text(text),
-                });
-            }
+        while a < old_range.end && b < new_range.end {
+            rows.push(Row::Pair(
+                styled(&old_styles, &diff.old, a),
+                styled(&new_styles, &diff.new, b),
+            ));
+            a += 1;
+            b += 1;
+        }
+        if old_range.end as usize == diff.old.len() && !old.is_empty() && !old.ends_with(b"\n") {
+            rows.push(Row::Text("\\ No newline at end of old file".into()));
+        }
+        if new_range.end as usize == diff.new.len() && !new.is_empty() && !new.ends_with(b"\n") {
+            rows.push(Row::Text("\\ No newline at end of new file".into()));
         }
     }
     if rows.is_empty() {
@@ -212,24 +208,14 @@ pub fn load(
         } => {
             let repo = repo()?;
             if *directory {
-                let tree = repo.tree(source)?.unwrap();
-                let rel = path.strip_prefix(&repo.root)?;
-                let tree = if rel.as_os_str().is_empty() {
-                    tree
-                } else {
-                    tree.get_path(rel)?.to_object(&repo.git)?.peel_to_tree()?
-                };
-                Ok(tree
-                    .iter()
-                    .map(|entry| {
+                Ok(repo
+                    .tree_entries(source, path.strip_prefix(&repo.root)?, false)?
+                    .into_iter()
+                    .map(|(path, directory)| {
                         Row::Text(format!(
                             "{}{}",
-                            clean(&String::from_utf8_lossy(entry.name_bytes())),
-                            if entry.kind() == Some(git2::ObjectType::Tree) {
-                                "/"
-                            } else {
-                                ""
-                            }
+                            clean(&path.to_string_lossy()),
+                            if directory { "/" } else { "" }
                         ))
                     })
                     .collect())

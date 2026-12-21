@@ -1,5 +1,9 @@
 use anyhow::{anyhow, Context, Result};
-use git2::{BranchType, Delta, Diff, DiffOptions, Oid, Repository, Status, StatusOptions};
+use gix::{
+    bstr::{BStr, ByteSlice},
+    Repository,
+};
+pub type Oid = gix::ObjectId;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
@@ -56,7 +60,8 @@ pub struct Repo {
 
 impl Repo {
     pub fn discover(path: &Path) -> Result<Self> {
-        let git = Repository::discover(path)?;
+        let mut git = gix::discover(path)?;
+        git.object_cache_size(16 * 1024 * 1024);
         let root = git
             .workdir()
             .context("repository has no working tree")?
@@ -78,7 +83,12 @@ impl Repo {
     }
 
     pub fn resolve(&self, name: &str) -> Result<Oid> {
-        Ok(self.git.revparse_single(name)?.peel_to_commit()?.id())
+        Ok(self
+            .git
+            .rev_parse_single(name)?
+            .object()?
+            .peel_to_commit()?
+            .id)
     }
 
     pub fn compare(&self, spec: &str) -> Result<Comparison> {
@@ -92,26 +102,96 @@ impl Repo {
         let a = self.resolve(if a.is_empty() { "HEAD" } else { a })?;
         let b = self.resolve(if b.is_empty() { "HEAD" } else { b })?;
         Ok(Comparison {
-            left: Source::Commit(if three { self.git.merge_base(a, b)? } else { a }),
+            left: Source::Commit(if three {
+                self.git
+                    .merge_base(a, b)?
+                    .context("no merge base")?
+                    .detach()
+            } else {
+                a
+            }),
             right: Source::Commit(b),
         })
     }
 
-    pub fn tree(&self, source: &Source) -> Result<Option<git2::Tree<'_>>> {
+    fn tree(&self, source: &Source) -> Result<gix::Tree<'_>> {
         match source {
-            Source::Commit(oid) => Ok(Some(self.git.find_commit(*oid)?.tree()?)),
-            Source::Empty => Ok(None),
+            Source::Commit(oid) => Ok(self.git.find_commit(*oid)?.tree()?),
+            Source::Empty => Ok(self.git.empty_tree()),
             _ => Err(anyhow!("source has no tree")),
         }
     }
 
-    pub fn path_signature(&self, commit: Oid, path: &Path) -> Result<Option<(Oid, i32)>> {
-        let tree = self.git.find_commit(commit)?.tree()?;
-        match tree.get_path(path) {
-            Ok(entry) => Ok(Some((entry.id(), entry.filemode()))),
-            Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
+    pub fn directory_exists(&self, source: &Source, path: &Path) -> Result<bool> {
+        if path.as_os_str().is_empty() {
+            return Ok(true);
         }
+        Ok(self
+            .tree(source)?
+            .lookup_entry_by_path(path)?
+            .is_some_and(|entry| entry.mode().is_tree()))
+    }
+
+    pub fn tree_entries(
+        &self,
+        source: &Source,
+        path: &Path,
+        recursive: bool,
+    ) -> Result<Vec<(PathBuf, bool)>> {
+        let tree = self.tree(source)?;
+        let tree = if path.as_os_str().is_empty() {
+            tree
+        } else {
+            let entry = tree
+                .lookup_entry_by_path(path)?
+                .context("directory does not exist")?;
+            self.git.find_tree(entry.object_id())?
+        };
+        fn walk(
+            repo: &Repository,
+            tree: gix::Tree<'_>,
+            parent: &Path,
+            recursive: bool,
+            out: &mut Vec<(PathBuf, bool)>,
+        ) -> Result<()> {
+            for entry in tree.iter() {
+                let entry = entry?;
+                let path = parent.join(path_from_bytes(entry.filename()));
+                let directory = entry.mode().is_tree();
+                if directory || entry.mode().is_blob_or_symlink() {
+                    out.push((path.clone(), directory));
+                    if directory && recursive {
+                        walk(repo, repo.find_tree(entry.id().detach())?, &path, true, out)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        let mut out = Vec::new();
+        walk(&self.git, tree, Path::new(""), recursive, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn path_signature(
+        &self,
+        commit: Oid,
+        path: &Path,
+    ) -> Result<Option<(Oid, gix::objs::tree::EntryMode)>> {
+        Ok(self
+            .tree(&Source::Commit(commit))?
+            .lookup_entry_by_path(path)?
+            .map(|entry| (entry.object_id(), entry.mode())))
+    }
+
+    pub fn tracked(&self, path: &Path) -> Result<bool> {
+        Ok(self
+            .git
+            .index_or_empty()?
+            .entry_by_path_and_stage(
+                path.as_os_str().as_encoded_bytes().as_bstr(),
+                gix::index::entry::Stage::Unconflicted,
+            )
+            .is_some())
     }
 
     pub fn blob(&self, source: &Source, path: &Path) -> Result<Option<Vec<u8>>> {
@@ -125,53 +205,60 @@ impl Repo {
                             .as_encoded_bytes()
                             .to_vec(),
                     )),
-                    Ok(_) => Ok(Some(std::fs::read(full)?)),
+                    Ok(meta) if meta.is_file() => Ok(Some(std::fs::read(full)?)),
+                    Ok(_) => Ok(None),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                     Err(e) => Err(e.into()),
                 };
             }
-            Source::Index => self.git.index()?.get_path(path, 0).map(|entry| entry.id),
+            Source::Index => self
+                .git
+                .index_or_empty()?
+                .entry_by_path_and_stage(
+                    path.as_os_str().as_encoded_bytes().as_bstr(),
+                    gix::index::entry::Stage::Unconflicted,
+                )
+                .map(|entry| entry.id),
             Source::Empty => None,
-            Source::Commit(_) => {
-                let tree = self.tree(source)?.unwrap();
-                match tree.get_path(path) {
-                    Ok(entry) => Some(entry.id()),
-                    Err(e) if e.code() == git2::ErrorCode::NotFound => None,
-                    Err(e) => return Err(e.into()),
-                }
-            }
+            Source::Commit(_) => self
+                .tree(source)?
+                .lookup_entry_by_path(path)?
+                .filter(|entry| entry.mode().is_blob_or_symlink())
+                .map(|entry| entry.object_id()),
         };
-        oid.map(|id| self.git.find_blob(id).map(|blob| blob.content().to_vec()))
+        oid.filter(|id| !id.is_null())
+            .map(|id| self.git.find_blob(id).map(|blob| blob.data.clone()))
             .transpose()
             .map_err(Into::into)
     }
 
-    pub fn diff(&self, comparison: &Comparison, path: Option<&Path>) -> Result<Diff<'_>> {
-        let mut opts = DiffOptions::new();
-        opts.include_untracked(true)
-            .recurse_untracked_dirs(true)
-            .show_untracked_content(true);
-        if let Some(path) = path {
-            opts.disable_pathspec_match(true).pathspec(path);
+    fn diff_worktree_blob(
+        &self,
+        path: &Path,
+        pipeline: &mut gix::filter::Pipeline<'_>,
+        index: &gix::index::State,
+    ) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let data = self.blob(&Source::Worktree, path)?.unwrap_or_default();
+        if !std::fs::symlink_metadata(self.root.join(path)).is_ok_and(|meta| meta.is_file()) {
+            return Ok(data);
         }
-        match (&comparison.left, &comparison.right) {
-            (Source::Index, Source::Worktree) => {
-                Ok(self.git.diff_index_to_workdir(None, Some(&mut opts))?)
-            }
-            (left, Source::Index) => {
-                Ok(self
-                    .git
-                    .diff_tree_to_index(self.tree(left)?.as_ref(), None, Some(&mut opts))?)
-            }
-            (left, Source::Worktree) => Ok(self
-                .git
-                .diff_tree_to_workdir_with_index(self.tree(left)?.as_ref(), Some(&mut opts))?),
-            (left, right) => Ok(self.git.diff_tree_to_tree(
-                self.tree(left)?.as_ref(),
-                self.tree(right)?.as_ref(),
-                Some(&mut opts),
-            )?),
-        }
+        let mut converted = Vec::new();
+        pipeline
+            .convert_to_git(data.as_slice(), path, index)?
+            .read_to_end(&mut converted)?;
+        Ok(converted)
+    }
+
+    pub fn diff_blobs(&self, comparison: &Comparison, path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
+        let old = self.blob(&comparison.left, path)?.unwrap_or_default();
+        let new = if comparison.right == Source::Worktree {
+            let (mut pipeline, index) = self.git.filter_pipeline(None)?;
+            self.diff_worktree_blob(path, &mut pipeline, &index)?
+        } else {
+            self.blob(&comparison.right, path)?.unwrap_or_default()
+        };
+        Ok((old, new))
     }
 
     pub fn changes(&self, comparison: &Comparison) -> Result<Vec<Change>> {
@@ -186,35 +273,96 @@ impl Repo {
                 return Ok(cached.clone());
             }
         }
-        let diff = self.diff(comparison, None)?;
-        let changes: Vec<_> = diff
-            .deltas()
-            .enumerate()
-            .filter_map(|(i, delta)| {
-                let status = match delta.status() {
-                    Delta::Added | Delta::Untracked => 'A',
-                    Delta::Deleted => 'D',
-                    Delta::Modified => 'M',
-                    Delta::Typechange => 'T',
-                    Delta::Conflicted => 'U',
-                    _ => return None,
-                };
-                Some(Change {
-                    path: delta.new_file().path()?.to_owned(),
-                    status,
-                    staged: false,
-                    stats: if stats {
-                        git2::Patch::from_diff(&diff, i)
-                            .ok()
-                            .flatten()
-                            .and_then(|patch| patch.line_stats().ok())
-                            .map(|(_, a, d)| (a, d))
-                    } else {
-                        None
-                    },
+        let mut changes = if immutable {
+            let left = self.tree(&comparison.left)?;
+            let right = self.tree(&comparison.right)?;
+            let mut result = Vec::new();
+            use gix::object::tree::diff::Change as TreeChange;
+            left.changes()?
+                .options(|options| {
+                    options.track_path().track_rewrites(None);
                 })
-            })
-            .collect();
+                .for_each_to_obtain_tree(&right, |change| {
+                    let (status, mode) = match change {
+                        TreeChange::Addition { entry_mode, .. } => ('A', entry_mode),
+                        TreeChange::Deletion { entry_mode, .. } => ('D', entry_mode),
+                        TreeChange::Modification {
+                            entry_mode,
+                            previous_entry_mode,
+                            ..
+                        } => (
+                            if entry_mode.kind() != previous_entry_mode.kind() {
+                                'T'
+                            } else {
+                                'M'
+                            },
+                            entry_mode,
+                        ),
+                        TreeChange::Rewrite { entry_mode, .. } => ('R', entry_mode),
+                    };
+                    if !mode.is_tree() {
+                        result.push(Change {
+                            path: path_from_bytes(change.location()),
+                            status,
+                            staged: false,
+                            stats: None,
+                        });
+                    }
+                    Ok(std::ops::ControlFlow::Continue(()))
+                })?;
+            result
+        } else if comparison.left == Source::Index && comparison.right == Source::Worktree {
+            self.status_changes(false)?
+        } else if comparison.right == Source::Index {
+            use gix::diff::index::ChangeRef;
+            let tree = self.tree(&comparison.left)?;
+            let index = self.git.index_or_empty()?;
+            let mut result = Vec::new();
+            self.git.tree_index_status(
+                &tree.id,
+                &index,
+                None,
+                gix::status::tree_index::TrackRenames::Disabled,
+                |change, _, _| {
+                    let status = match change {
+                        ChangeRef::Addition { .. } => 'A',
+                        ChangeRef::Deletion { .. } => 'D',
+                        _ => 'M',
+                    };
+                    result.push(Change {
+                        path: path_from_bytes(change.location()),
+                        status,
+                        staged: true,
+                        stats: None,
+                    });
+                    Ok(std::ops::ControlFlow::Continue(()))
+                },
+            )?;
+            result
+        } else {
+            return Err(anyhow!("unsupported comparison"));
+        };
+        changes.sort_by(|a, b| a.path.cmp(&b.path));
+        if stats {
+            let mut filter = (comparison.right == Source::Worktree)
+                .then(|| self.git.filter_pipeline(None))
+                .transpose()?;
+            for change in &mut changes {
+                let old = self.blob(&comparison.left, &change.path);
+                let new = match &mut filter {
+                    Some((pipeline, index)) => {
+                        self.diff_worktree_blob(&change.path, pipeline, index)
+                    }
+                    None => self
+                        .blob(&comparison.right, &change.path)
+                        .map(Option::unwrap_or_default),
+                };
+                change.stats = match (old, new) {
+                    (Ok(old), Ok(new)) => crate::text_diff::stats(&old.unwrap_or_default(), &new),
+                    _ => None,
+                };
+            }
+        }
         if immutable && stats {
             self.changes
                 .lock()
@@ -224,53 +372,111 @@ impl Repo {
         Ok(changes)
     }
 
-    pub fn dirty(&self) -> Result<Vec<Change>> {
-        let mut opts = StatusOptions::new();
-        opts.include_untracked(true)
-            .recurse_untracked_dirs(true)
-            .exclude_submodules(true);
-        let statuses = self.git.statuses(Some(&mut opts))?;
-        let staged_mask = Status::INDEX_NEW
-            | Status::INDEX_MODIFIED
-            | Status::INDEX_DELETED
-            | Status::INDEX_RENAMED
-            | Status::INDEX_TYPECHANGE;
-        Ok(statuses
-            .iter()
-            .map(|entry| {
-                let s = entry.status();
-                let path = entry.path_bytes();
-                #[cfg(unix)]
-                let path = PathBuf::from(std::ffi::OsStr::from_bytes(path));
-                #[cfg(not(unix))]
-                let path = PathBuf::from(String::from_utf8_lossy(path).as_ref());
-                let status = if s.is_conflicted() {
-                    'U'
-                } else if s.intersects(Status::WT_DELETED | Status::INDEX_DELETED) {
-                    'D'
-                } else if s.intersects(Status::WT_NEW | Status::INDEX_NEW) {
-                    'A'
-                } else {
-                    'M'
-                };
-                Change {
+    fn status_changes(&self, include_staged: bool) -> Result<Vec<Change>> {
+        use gix::status::{index_worktree::iter::Summary, Item, UntrackedFiles};
+        let platform = self
+            .git
+            .status(gix::progress::Discard)?
+            .untracked_files(UntrackedFiles::Files)
+            .index_worktree_rewrites(None)
+            .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
+            .index_worktree_submodules(gix::status::Submodule::Given {
+                ignore: gix::submodule::config::Ignore::All,
+                check_dirty: false,
+            });
+        let mut changes = std::collections::BTreeMap::<PathBuf, Change>::new();
+        let items: Box<dyn Iterator<Item = gix::Result<Item>>> = if include_staged {
+            Box::new(platform.into_iter(Vec::new())?)
+        } else {
+            Box::new(
+                platform
+                    .into_index_worktree_iter(Vec::new())?
+                    .map(|item| item.map(Item::IndexWorktree)),
+            )
+        };
+        for item in items {
+            let item = item?;
+            let path = path_from_bytes(item.location());
+            let (status, staged) = match item {
+                Item::IndexWorktree(item) => {
+                    let Some(summary) = item.summary() else {
+                        continue;
+                    };
+                    (
+                        match summary {
+                            Summary::Removed => 'D',
+                            Summary::Added | Summary::IntentToAdd => 'A',
+                            Summary::TypeChange => 'T',
+                            Summary::Conflict => 'U',
+                            _ => 'M',
+                        },
+                        false,
+                    )
+                }
+                Item::TreeIndex(change) => {
+                    if !include_staged {
+                        continue;
+                    }
+                    use gix::diff::index::Change;
+                    (
+                        match change {
+                            Change::Addition { .. } => 'A',
+                            Change::Deletion { .. } => 'D',
+                            _ => 'M',
+                        },
+                        true,
+                    )
+                }
+            };
+            changes
+                .entry(path.clone())
+                .and_modify(|entry| {
+                    entry.staged |= staged;
+                    if status == 'U'
+                        || entry.status != 'U'
+                            && (status == 'D' || entry.status != 'D' && status == 'A')
+                    {
+                        entry.status = status;
+                    }
+                })
+                .or_insert(Change {
                     path,
                     status,
-                    staged: s.intersects(staged_mask),
+                    staged,
                     stats: None,
-                }
-            })
-            .collect())
+                });
+        }
+        Ok(changes.into_values().collect())
+    }
+
+    pub fn dirty(&self) -> Result<Vec<Change>> {
+        self.status_changes(true)
+    }
+
+    pub fn parent(&self, oid: Oid) -> Result<Option<Oid>> {
+        Ok(self
+            .git
+            .find_commit(oid)?
+            .parent_ids()
+            .next()
+            .map(|id| id.detach()))
     }
 
     pub fn branches(&self) -> Result<Vec<Branch>> {
         let mut branches = Vec::new();
-        for item in self.git.branches(Some(BranchType::Local))? {
-            let (branch, _) = item?;
+        let head = self.git.head_name()?;
+        let refs = self.git.references()?;
+        for reference in refs.local_branches()? {
+            let mut branch = reference?;
+            let name = branch.name().shorten().to_string();
+            let current = head
+                .as_ref()
+                .is_some_and(|head| head.as_ref() == branch.name());
+            let oid = branch.peel_to_commit()?.id;
             branches.push(Branch {
-                name: branch.name()?.context("non-UTF8 branch name")?.to_owned(),
-                oid: branch.get().peel_to_commit()?.id(),
-                current: branch.is_head(),
+                name,
+                oid,
+                current,
                 parents: vec![],
             });
         }
@@ -295,11 +501,8 @@ impl Repo {
                 }
                 if let std::collections::hash_map::Entry::Vacant(entry) = graph.entry(oid) {
                     entry.insert(match self.git.find_commit(oid) {
-                        Ok(commit) => commit.parent_ids().collect(),
-                        Err(error)
-                            if error.code() == git2::ErrorCode::NotFound
-                                && self.git.is_shallow() =>
-                        {
+                        Ok(commit) => commit.parent_ids().map(|id| id.detach()).collect(),
+                        Err(_) if self.git.is_shallow()? => {
                             vec![]
                         }
                         Err(error) => return Err(error.into()),
@@ -317,17 +520,20 @@ impl Repo {
     }
 
     pub fn git_graph_rows(&self, branches: &[Branch]) -> Result<Vec<(usize, String)>> {
-        let mut walk = self.git.revwalk()?;
         let mut tips = HashMap::<Oid, Vec<usize>>::new();
         for (i, branch) in branches.iter().enumerate() {
-            walk.push(branch.oid)?;
             tips.entry(branch.oid).or_default().push(i);
         }
-        walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)?;
+        let walk = self
+            .git
+            .rev_walk(branches.iter().map(|branch| branch.oid))
+            .sorting(gix::revision::walk::Sorting::TopoOrder)
+            .all()?;
         let mut lanes = Vec::new();
         let mut rows = Vec::new();
         for oid in walk {
-            let oid = oid?;
+            let info = oid?;
+            let oid = info.id;
             let lane = if let Some(lane) = lanes.iter().position(|id| *id == oid) {
                 lane
             } else {
@@ -349,13 +555,16 @@ impl Repo {
                     ));
                 }
             }
-            let parents = self
-                .git
-                .find_commit(oid)?
-                .parent_ids()
+            let parents = info
+                .parent_ids
+                .iter()
                 .filter(|id| !lanes.contains(id))
+                .copied()
                 .collect::<Vec<_>>();
             lanes.splice(lane..=lane, parents);
+            if rows.len() == branches.len() {
+                break;
+            }
         }
         Ok(rows)
     }
@@ -364,35 +573,36 @@ impl Repo {
         let mut cache = self.dates.borrow_mut();
         if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(oid) {
             let mut dates = HashMap::<PathBuf, FileDates>::new();
-            let mut walk = self.git.revwalk()?;
-            walk.push(oid)?;
-            walk.set_sorting(git2::Sort::TIME | git2::Sort::TOPOLOGICAL)?;
-            for id in walk {
-                let id = id?;
-                let commit = self.git.find_commit(id)?;
-                if commit.parent_count() > 1 {
+            let walk = self
+                .git
+                .rev_walk([oid])
+                .sorting(gix::revision::walk::Sorting::DateOrder)
+                .all()?;
+            for info in walk {
+                let info = info?;
+                if info.parent_ids.len() > 1 {
                     continue;
                 }
-                let left = commit
-                    .parent_id(0)
-                    .map(Source::Commit)
-                    .unwrap_or(Source::Empty);
                 let comparison = Comparison {
-                    left,
-                    right: Source::Commit(id),
+                    left: info
+                        .parent_ids
+                        .first()
+                        .copied()
+                        .map(Source::Commit)
+                        .unwrap_or(Source::Empty),
+                    right: Source::Commit(info.id),
                 };
-                let diff = self.diff(&comparison, None)?;
-                let timestamp = commit.time().seconds();
-                for delta in diff.deltas() {
-                    let Some(path) = delta.new_file().path() else {
-                        continue;
-                    };
+                let changes = self.changes(&comparison)?;
+                let timestamp = info.commit_time.unwrap_or(0);
+                for delta in changes {
+                    let path = delta.path.as_path();
+
                     for ancestor in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
                         let date = dates.entry(ancestor.to_owned()).or_default();
                         if date.modified == 0 {
                             date.modified = timestamp;
                         }
-                        if delta.status() == Delta::Added {
+                        if delta.status == 'A' {
                             if ancestor == path {
                                 if date.added == 0 {
                                     date.added = timestamp;
@@ -433,8 +643,10 @@ impl Repo {
     }
 }
 
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
+fn path_from_bytes(path: &BStr) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(path.as_ref()))
+}
 
 pub fn branch_tree(branches: &[Branch], root: Option<usize>) -> Vec<(usize, String)> {
     let mut children = vec![Vec::new(); branches.len()];
@@ -482,4 +694,88 @@ pub fn branch_tree(branches: &[Branch], root: Option<usize>) -> Vec<(usize, Stri
         visit(i, branches, &children, "", "", "", &mut out);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn status_and_filtered_diff_match_git_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored\n").unwrap();
+        std::fs::write(root.join("file.txt"), "first\nsecond\n").unwrap();
+        std::fs::write(root.join("deleted"), "old\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "initial"]);
+        std::fs::write(root.join("file.txt"), "first\r\nmodified\r\n").unwrap();
+        std::fs::write(root.join("staged"), "staged\n").unwrap();
+        git(root, &["add", "staged"]);
+        std::fs::remove_file(root.join("deleted")).unwrap();
+        std::fs::write(root.join("untracked"), "untracked\n").unwrap();
+        std::fs::write(root.join("ignored"), "ignored\n").unwrap();
+        let repo = Repo::discover(root).unwrap();
+        let changes = repo
+            .changes_with_stats(
+                &Comparison {
+                    left: Source::Index,
+                    right: Source::Worktree,
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            changes
+                .iter()
+                .map(|c| (c.path.to_str().unwrap(), c.status, c.stats))
+                .collect::<Vec<_>>(),
+            vec![
+                ("deleted", 'D', Some((0, 1))),
+                ("file.txt", 'M', Some((1, 1))),
+                ("untracked", 'A', Some((1, 0)))
+            ]
+        );
+        let all = repo.dirty().unwrap();
+        assert_eq!(
+            all.iter()
+                .filter(|c| c.staged)
+                .map(|c| c.path.to_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["staged"]
+        );
+        let staged = repo
+            .changes(&Comparison {
+                left: Source::Commit(repo.resolve("HEAD").unwrap()),
+                right: Source::Index,
+            })
+            .unwrap();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].path, Path::new("staged"));
+    }
 }

@@ -1,9 +1,12 @@
 mod actions;
+mod bench;
 mod cli;
+mod grammar_pack;
 mod highlight;
 mod preview;
 mod repo;
 mod screens;
+mod text_diff;
 mod theme;
 mod ui;
 mod view;
@@ -76,6 +79,13 @@ fn main() -> Result<()> {
             }
         })
         .ok();
+    if command == "__bench" {
+        return bench::run(
+            repo.as_ref()
+                .ok_or_else(|| anyhow::anyhow!("repository required"))?,
+            &args,
+        );
+    }
     if let Some(screen) = start(&command, args, repo.as_ref(), &cwd)? {
         run_ui(screen, repo.as_ref(), &cwd)?;
     }

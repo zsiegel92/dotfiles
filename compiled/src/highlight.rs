@@ -1,77 +1,67 @@
-//! Syntax parsing runs in the preview worker, retaining actual source context
-//! for either side of a diff. Only requested source lines become owned spans.
+//! Parse source lines with bundled TextMate grammars, retaining hunk context.
+use crate::grammar_pack::GrammarPack;
 use crate::{preview::clean, theme};
 use ratatui::text::Span;
-use std::{collections::HashMap, ops::Range, path::Path};
-use syntect::{
-    easy::HighlightLines,
-    highlighting::{Color, Theme},
-    parsing::SyntaxSet,
-    util::LinesWithEndings,
-};
+use std::{cell::RefCell, collections::HashMap, ops::Range, path::Path};
+use syntactic::{Languages, Tokenizer, HIGHLIGHT_NAMES};
 
 pub type CodeLine = Vec<Span<'static>>;
 
 pub fn clean_code(text: &str) -> String {
     clean(&text.replace('\t', "    "))
 }
-
 pub fn plain(text: &str) -> CodeLine {
     vec![Span::raw(clean_code(text))]
 }
 
 pub struct Highlighter {
-    syntaxes: SyntaxSet,
-    theme: Theme,
+    registry: RefCell<GrammarPack>,
+    languages: Languages,
+    styles: syntactic::Highlighter,
+    tokenizers: RefCell<HashMap<String, Tokenizer>>,
 }
 
 impl Highlighter {
     pub fn new() -> Self {
         Self {
-            syntaxes: SyntaxSet::load_defaults_newlines(),
-            theme: theme::syntax_theme(),
+            registry: RefCell::new(GrammarPack::default()),
+            languages: Languages::builtin(),
+            styles: syntactic::Highlighter::new(HIGHLIGHT_NAMES),
+            tokenizers: RefCell::new(HashMap::new()),
         }
     }
 
-    /// Infer from a filename or extension, falling back to the actual first
-    /// line (including shebangs). Never open a path to infer a committed file.
     fn scan(
         &self,
         path: &Path,
         source: &str,
         selected: impl Iterator<Item = usize>,
     ) -> Vec<(usize, CodeLine)> {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let ext = path.extension().and_then(|n| n.to_str()).unwrap_or("");
-        let syntax = self
-            .syntaxes
-            .find_syntax_by_extension(name)
-            .or_else(|| self.syntaxes.find_syntax_by_extension(ext))
-            .or_else(|| {
-                // Use the closest bundled grammar where an ecosystem-specific
-                // extension doesn't have its own grammar.
-                let related = match ext {
-                    "ts" | "tsx" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => "js",
-                    "mojo" => "py",
-                    "zsh" => "sh",
-                    "jsonc" => "json",
-                    "mdx" => "md",
-                    _ => return None,
-                };
-                self.syntaxes.find_syntax_by_extension(related)
-            })
-            .or_else(|| {
-                let first = source.lines().next().unwrap_or("");
-                shebang_extension(first)
-                    .and_then(|extension| self.syntaxes.find_syntax_by_extension(extension))
-                    .or_else(|| self.syntaxes.find_syntax_by_first_line(first))
+        let first = source.lines().next().unwrap_or("");
+        let language = self.languages.detect(path, first).or_else(|| {
+            let extension =
+                shebang_extension(first).or_else(|| match path.extension()?.to_str()? {
+                    "mojo" => Some("py"),
+                    "zsh" => Some("sh"),
+                    _ => None,
+                })?;
+            self.languages.detect(format!("file.{extension}"), first)
+        });
+        let mut tokenizers = self.tokenizers.borrow_mut();
+        let mut tokenizer = language
+            .and_then(|lang| lang.scope.as_deref())
+            .and_then(|scope| match tokenizers.entry(scope.to_owned()) {
+                std::collections::hash_map::Entry::Occupied(entry) => Some(entry.into_mut()),
+                std::collections::hash_map::Entry::Vacant(entry) => self
+                    .registry
+                    .borrow_mut()
+                    .grammar(scope)
+                    .map(|grammar| entry.insert(Tokenizer::new(grammar))),
             });
-        let mut highlighter = syntax.map(|syntax| HighlightLines::new(syntax, &self.theme));
-        let default = self.theme.settings.foreground.unwrap_or(Color::WHITE);
+        let mut state = None;
         let mut wanted = selected.peekable();
         let mut result = Vec::new();
-        for (i, line) in LinesWithEndings::from(source).enumerate() {
-            // Git uses one-based source line numbers.
+        for (i, line) in source.lines().enumerate() {
             let number = i + 1;
             while wanted.peek().is_some_and(|&next| next < number) {
                 wanted.next();
@@ -79,28 +69,43 @@ impl Highlighter {
             let Some(&next) = wanted.peek() else {
                 break;
             };
-            // Advance the syntax parser through unchanged lines for context,
-            // but avoid allocating owned spans for them.
-            let regions = highlighter
-                .as_mut()
-                .and_then(|highlighter| highlighter.highlight_line(line, &self.syntaxes).ok());
             if next != number {
+                if let Some(tokenizer) = tokenizer.as_mut() {
+                    state = Some(tokenizer.advance_line(line, state.as_ref()));
+                }
                 continue;
             }
             wanted.next();
-            let spans = regions
-                .map(|regions| {
-                    regions
-                        .into_iter()
-                        .filter_map(|(style, text)| {
-                            let text = text.trim_end_matches(['\r', '\n']);
-                            (!text.is_empty()).then(|| {
-                                Span::styled(clean_code(text), theme::syntax(style, default))
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_else(|| plain(line.trim_end_matches(['\r', '\n'])));
+            let tokens = tokenizer.as_mut().map(|tokenizer| {
+                let tokenized = tokenizer.tokenize_line(line, state.as_ref());
+                state = Some(tokenized.state);
+                tokenized.tokens
+            });
+            let spans = match tokens {
+                Some(tokens) => {
+                    let mut spans = Vec::new();
+                    let mut offset = 0;
+                    for token in tokens {
+                        if token.start > offset {
+                            spans.push(Span::raw(clean_code(&line[offset..token.start])));
+                        }
+                        let style = self
+                            .styles
+                            .highlight(&token.scopes)
+                            .map(|index| theme::syntax(HIGHLIGHT_NAMES[index]))
+                            .unwrap_or_default();
+                        if let Some(text) = line.get(token.start..token.end) {
+                            spans.push(Span::styled(clean_code(text), style));
+                        }
+                        offset = token.end;
+                    }
+                    if offset < line.len() {
+                        spans.push(Span::raw(clean_code(&line[offset..])));
+                    }
+                    spans
+                }
+                None => plain(line),
+            };
             result.push((number, spans));
         }
         result

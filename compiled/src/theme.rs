@@ -46,99 +46,28 @@ pub fn diff_marker(added: bool) -> Style {
 }
 /// Scope-based syntax colors shared by ordinary files and both diff layouts.
 /// Warm strings and cool identifiers retain their contrast on red/green fills.
-pub fn syntax_theme() -> syntect::highlighting::Theme {
-    use syntect::highlighting::{Color, FontStyle, StyleModifier, Theme, ThemeItem, ThemeSettings};
-
-    let rgb = |(r, g, b)| Color { r, g, b, a: 255 };
-    let rules = [
-        (
-            "comment, punctuation.definition.comment",
-            (155, 177, 154),
-            FontStyle::ITALIC,
-        ),
-        (
-            "string, punctuation.definition.string",
-            (255, 190, 146),
-            FontStyle::empty(),
-        ),
-        (
-            "constant.numeric, constant.language, constant.character, constant.other",
-            (177, 226, 161),
-            FontStyle::empty(),
-        ),
-        ("keyword, storage", (219, 169, 255), FontStyle::empty()),
-        ("keyword.operator", (145, 205, 242), FontStyle::empty()),
-        (
-            "storage.type, entity.name.type, entity.name.class, support.type, support.class",
-            (112, 222, 206),
-            FontStyle::empty(),
-        ),
-        (
-            "entity.name.function, support.function, variable.function",
-            (255, 224, 147),
-            FontStyle::empty(),
-        ),
-        (
-            "variable, meta.function.parameters",
-            (156, 212, 255),
-            FontStyle::empty(),
-        ),
-        (
-            "variable.language, support.constant",
-            (145, 205, 242),
-            FontStyle::empty(),
-        ),
-        ("punctuation", (159, 181, 198), FontStyle::empty()),
-        ("entity.name.tag", (145, 205, 242), FontStyle::empty()),
-        (
-            "entity.other.attribute-name",
-            (255, 224, 147),
-            FontStyle::empty(),
-        ),
-        ("markup.heading", (145, 205, 242), FontStyle::BOLD),
-        ("markup.bold", (255, 224, 147), FontStyle::BOLD),
-        ("invalid", (255, 129, 143), FontStyle::UNDERLINE),
-    ];
-
-    Theme {
-        name: Some("fz".into()),
-        settings: ThemeSettings {
-            foreground: Some(rgb((213, 224, 231))),
-            ..ThemeSettings::default()
-        },
-        scopes: rules
-            .into_iter()
-            .map(|(scope, color, font_style)| ThemeItem {
-                scope: scope.parse().expect("valid bundled syntax scope"),
-                style: StyleModifier {
-                    foreground: Some(rgb(color)),
-                    font_style: Some(font_style),
-                    background: None,
-                },
-            })
-            .collect(),
-        ..Theme::default()
+pub fn syntax(name: &str) -> Style {
+    let base = name.split('.').next().unwrap_or(name);
+    let color = match base {
+        "comment" => Color::Rgb(155, 177, 154),
+        "string" => Color::Rgb(255, 190, 146),
+        "constant" | "number" | "boolean" => Color::Rgb(177, 226, 161),
+        "keyword" => Color::Rgb(219, 169, 255),
+        "operator" => Color::Rgb(145, 205, 242),
+        "type" | "constructor" => Color::Rgb(112, 222, 206),
+        "function" | "attribute" => Color::Rgb(255, 224, 147),
+        "variable" | "property" => Color::Rgb(156, 212, 255),
+        "punctuation" => Color::Rgb(159, 181, 198),
+        "tag" | "namespace" => Color::Rgb(145, 205, 242),
+        "invalid" | "error" => Color::Rgb(255, 129, 143),
+        _ => return Style::default(),
+    };
+    let style = Style::default().fg(color);
+    if base == "comment" {
+        style.add_modifier(Modifier::ITALIC)
+    } else {
+        style
     }
-}
-
-pub fn syntax(style: syntect::highlighting::Style, default: syntect::highlighting::Color) -> Style {
-    use syntect::highlighting::FontStyle;
-    let mut result = Style::default();
-    // Inherit the terminal's foreground for ordinary code.
-    if style.foreground != default {
-        let c = style.foreground;
-        result = result.fg(Color::Rgb(c.r, c.g, c.b));
-    }
-    if style.font_style.contains(FontStyle::BOLD) {
-        result = result.add_modifier(Modifier::BOLD);
-    }
-    if style.font_style.contains(FontStyle::ITALIC) {
-        result = result.add_modifier(Modifier::ITALIC);
-    }
-    if style.font_style.contains(FontStyle::UNDERLINE) {
-        result = result.add_modifier(Modifier::UNDERLINED);
-    }
-    result
 }
 
 /// A change's status and line counts use the same colors in any picker or

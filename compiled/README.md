@@ -4,7 +4,7 @@ An experimental native implementation of the dotfiles Git and filesystem pickers
 
 ## Try it
 
-Build with Rust 1.88 or newer and a C compiler (libgit2 is built with the executable).
+Build with Rust 1.95 or newer and the platform linker. Gitoxide, Imara Diff, Syntactic and the compression backend are pure Rust. On macOS the system linker and SDK come with Xcode Command Line Tools.
 
 ```sh
 cargo build --release --manifest-path compiled/Cargo.toml
@@ -50,11 +50,11 @@ In gscode, unified diffs put the complete picker (prompt, legend and results) to
 
 The shared terminal palette in `src/theme.rs` defines prompt, legend, status, line-count, border, selection and diff styles. The high-contrast syntax scope palette is configured in the same module. Interactive output explicitly enables ANSI colors, like the original forced-color previews. The terminal still controls the font.
 
-Syntect uses a bundled grammar selected from the filename, extension or first line (including env-based shebangs such as `uv run --script`). Closely related grammars cover extensions such as TypeScript and Mojo when a dedicated grammar is unavailable. Both sides of a diff use syntax context from their own file version, including lines before the visible hunks. Unified and side-by-side modes share the same token colors. Additions and removals get distinct foreground markers and background colors while preserving the token colors.
+Syntactic uses bundled VS Code-compatible TextMate grammars selected from the filename, extension or first line (including env-based shebangs such as `uv run --script`). Closely related grammars cover extensions such as TypeScript and Mojo when a dedicated grammar is unavailable. Both sides of a diff use syntax context from their own file version, including lines before the visible hunks. Unified and side-by-side modes share the same token colors. Additions and removals get distinct foreground markers and background colors while preserving the token colors.
 
 ## Architecture
 
-Rust gives us ownership of the repository data, the terminal event loop, and the preview display. Libgit2 provides object storage, index and worktree reads, revision resolution, tree walking, and diff construction. Ratatui and Crossterm provide terminal rendering and input. SkimMatcher supplies fuzzy matching, with a small implementation of common fzf query operators. Syntect supplies syntax parsing using bundled grammar data and Oniguruma.
+Rust gives us ownership of the repository data, the terminal event loop, and the preview display. Gitoxide provides object storage, index and worktree reads, revision resolution and tree walking; Imara Diff computes line changes. Ratatui and Crossterm provide terminal rendering and input. SkimMatcher supplies fuzzy matching, with a small implementation of common fzf query operators. Syntactic supplies line-by-line TextMate parsing, with Rexty for regular expressions. A build script compresses the upstream grammar collection and generates its dependency index for lazy loading.
 
 ```
 cli.rs                     command flags and initial screen construction
@@ -63,6 +63,9 @@ screens.rs                 typed entries, screen modes, filtering and navigation
 actions.rs                 keyboard handlers and external app integration
 preview.rs                 background preview worker, styled diff rows and wrapping
 highlight.rs               language inference and syntax parsing
+grammar_pack.rs            lazy decompression and grammar dependency loading
+text_diff.rs               native line diff and context grouping
+bench.rs                   headless performance harness
 theme.rs                   shared semantic palette and syntax theme
 view.rs                    picker layout and themed rendering
 ui.rs                      terminal loop, screen stack and preview cache
@@ -72,9 +75,9 @@ The central abstraction is a comparison of typed sources (commit OID, index, wor
 
 A branch ancestry scan caches decoded commit parent lists across all branches. Branch views and restack planning use the same inferred parents. File history compares cached tree-entry identities before requesting a patch. The explorer caches commit-history dates by OID, and filename/content filtering retains file contents for subsequent keystrokes.
 
-The UI owns a screen stack, so drill-down and help require neither a new terminal process nor reconstructing the parent's picker state. The preview worker owns its own libgit2 handle and shares an immutable comparison-summary cache with the UI repository handle. It processes the focused item first and opportunistically preloads neighboring items. New requests supersede queued work. A bounded LRU stores preview rows, and generation numbers prevent stale worktree results from being applied after a refresh. Committed previews survive view refreshes. Syntax parsing is performed by the worker, and only visible hunk source lines become owned syntax spans. The UI caches the current reflowed preview by width and diff mode, and draws only the visible physical rows during scrolling.
+The UI owns a screen stack, so drill-down and help require neither a new terminal process nor reconstructing the parent's picker state. The preview worker owns its own Gitoxide handle and shares an immutable comparison-summary cache with the UI repository handle. It processes the focused item first and opportunistically preloads neighboring items. New requests supersede queued work. A bounded LRU stores preview rows, and generation numbers prevent stale worktree results from being applied after a refresh. Committed previews survive view refreshes. Syntax parsing is performed by the worker, and only visible hunk source lines become owned syntax spans. The UI caches the current reflowed preview by width and diff mode, and draws only the visible physical rows during scrolling.
 
-There is no fzf, jq, bat, delta, Hunk, Python, or shell process in the read/preview pipeline. The release binary on the development Mac is approximately 3.5 MB and links to OS-provided libraries.
+There is no fzf, jq, bat, delta, Hunk, Python, or shell process in the read/preview pipeline. The release binary on the development Mac is approximately 10 MB, including the compressed grammar collection, and links to OS-provided libraries.
 
 ## Current boundaries
 
@@ -82,7 +85,7 @@ There is no fzf, jq, bat, delta, Hunk, Python, or shell process in the read/prev
 - VS Code, pbcopy, and glab remain external application integrations. Snapshots written for editors have unique temporary directories and are retained because VS Code can read them after the picker exits.
 - Preview rendering has syntax highlighting, diff backgrounds, side-by-side pairing, line-numbered file previews, and physical-row wrapping. Exact delta/Hunk rendering, richer changeset navigation, fzf's full extended-query grammar and custom fzf options are future parity work. The branch graph renderer uses native commit lanes and branch tips, with simplified connector rendering.
 - Initial list generation, large history/date scans and the first content search still execute synchronously. Previews run asynchronously with a loading indicator and adjacent-item prefetch. Large repositories need further profiling, bounded preview memory by byte size, cancellable list loading, and more granular cache invalidation.
-- Libgit2 is a separate Git implementation. Test additional repository formats, shallow/partial repositories, worktree changes during a session, renames, binary files, submodules, and special filenames before retiring the existing commands.
+- Gitoxide is a separate Git implementation. Test additional repository formats, shallow/partial repositories, worktree changes during a session, renames, binary files, submodules, and special filenames before retiring the existing commands.
 
 ## Verification
 
@@ -103,3 +106,5 @@ A small warm-process benchmark on the development Mac used a fixture with 21 com
 | restack-cmds --no-push | 83.41 ms | 5.13 ms |
 
 These numbers include process startup and are specific to this fixture. Interactive preview latency and memory use on large repositories remain to be measured.
+
+See [BENCHMARKS.md](BENCHMARKS.md) for the measured backend and release-profile experiments.
