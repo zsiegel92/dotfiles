@@ -7,7 +7,7 @@ use crate::{
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
 use unicode_width::UnicodeWidthStr;
@@ -16,27 +16,32 @@ struct Panels {
     selector: Rect,
     preview: Rect,
     footer: Rect,
+    preview_border: Borders,
 }
 
-fn panels(area: Rect, screen: &Screen) -> Panels {
-    let outer = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
+fn panels(area: Rect, screen: &Screen, status_visible: bool) -> Panels {
+    let footer_height = u16::from(status_visible && area.height > 1);
+    let outer =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(footer_height)]).split(area);
     let body = outer[0];
     if matches!(screen.mode, Mode::Pager { changeset: false }) {
         return Panels {
             selector: Rect::default(),
             preview: body,
             footer: outer[1],
+            preview_border: Borders::NONE,
         };
     }
-    let (selector, preview) = match screen.placement(body.width) {
+    let placement = screen.placement(body.width);
+    let (selector, preview, preview_border) = match placement {
         Placement::Top => {
             // Fit small filtered lists, reserving the rest for the preview.
             let legend = if screen.hide_legend {
                 0
             } else {
-                legend_lines(&screen.header(), body.width.saturating_sub(2)).len() as u16
+                legend_lines(&screen.header(), body.width).len() as u16
             };
-            let overhead = legend.saturating_add(3);
+            let overhead = legend.saturating_add(2);
             let desired =
                 overhead.saturating_add(screen.matches.len().min(u16::MAX as usize) as u16);
             let max = ((u32::from(body.height) * u32::from(screen.selector) / 100) as u16)
@@ -47,7 +52,7 @@ fn panels(area: Rect, screen: &Screen) -> Panels {
                 .min(body.height.saturating_sub(3));
             let split =
                 Layout::vertical([Constraint::Length(height), Constraint::Min(0)]).split(body);
-            (split[0], split[1])
+            (split[0], split[1], Borders::TOP)
         }
         _ => {
             let split = Layout::horizontal([
@@ -55,13 +60,14 @@ fn panels(area: Rect, screen: &Screen) -> Panels {
                 Constraint::Percentage(100 - screen.selector),
             ])
             .split(body);
-            (split[0], split[1])
+            (split[0], split[1], Borders::LEFT)
         }
     };
     Panels {
         selector,
         preview,
         footer: outer[1],
+        preview_border,
     }
 }
 
@@ -100,10 +106,9 @@ fn prompt(screen: &Screen) -> &'static str {
     }
 }
 
-fn panel(title: Line<'static>) -> Block<'static> {
+fn panel(title: Line<'static>, borders: Borders) -> Block<'static> {
     Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .borders(borders)
         .border_style(theme::border())
         .title(title)
 }
@@ -239,13 +244,16 @@ fn draw_selector(frame: &mut Frame, screen: &Screen, area: Rect) {
     if area.is_empty() {
         return;
     }
-    let block = panel(Line::from(vec![
-        Span::styled(format!(" {} ", title(screen)), theme::accent()),
-        Span::styled(
-            format!(" {}/{} ", screen.matches.len(), screen.entries.len()),
-            theme::muted(),
-        ),
-    ]));
+    let block = panel(
+        Line::from(vec![
+            Span::styled(format!("{} ", title(screen)), theme::accent()),
+            Span::styled(
+                format!(" {}/{} ", screen.matches.len(), screen.entries.len()),
+                theme::muted(),
+            ),
+        ]),
+        Borders::NONE,
+    );
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.is_empty() {
@@ -313,8 +321,12 @@ fn draw_selector(frame: &mut Frame, screen: &Screen, area: Rect) {
     }
 }
 
-pub fn preview_width(area: Rect, screen: &Screen) -> usize {
-    panels(area, screen).preview.width.saturating_sub(2) as usize
+pub fn preview_width(area: Rect, screen: &Screen, status_visible: bool) -> usize {
+    let regions = panels(area, screen, status_visible);
+    regions
+        .preview
+        .width
+        .saturating_sub(u16::from(regions.preview_border.contains(Borders::LEFT))) as usize
 }
 
 pub fn draw(
@@ -325,7 +337,7 @@ pub fn draw(
     spinner: &str,
     status: &str,
 ) {
-    let regions = panels(frame.area(), screen);
+    let regions = panels(frame.area(), screen, !status.is_empty());
     draw_selector(frame, screen, regions.selector);
     let file_view = matches!(
         screen.mode,
@@ -341,11 +353,12 @@ pub fn draw(
     } else {
         "preview"
     };
-    let mut heading = vec![Span::styled(format!(" {heading} "), theme::accent())];
+    let mut heading = vec![Span::styled(format!("{heading} "), theme::accent())];
     if let Some(entry) = screen.current() {
         heading.push(Span::styled(format!("· {} ", entry.search), theme::muted()));
     }
-    let visible = regions.preview.height.saturating_sub(2) as usize;
+    let block = panel(Line::from(heading), regions.preview_border);
+    let visible = block.inner(regions.preview).height as usize;
     let display = if let Some(lines) = lines {
         screen.scroll = screen
             .scroll
@@ -361,14 +374,13 @@ pub fn draw(
     } else {
         vec![]
     };
-    frame.render_widget(
-        Paragraph::new(display).block(panel(Line::from(heading))),
-        regions.preview,
-    );
-    frame.render_widget(
-        Paragraph::new(status).style(theme::status('M')),
-        regions.footer,
-    );
+    frame.render_widget(Paragraph::new(display).block(block), regions.preview);
+    if !regions.footer.is_empty() {
+        frame.render_widget(
+            Paragraph::new(status).style(theme::status('M')),
+            regions.footer,
+        );
+    }
 }
 
 /// Wrap styled preview text into physical rows, preferring whitespace breaks.
@@ -474,6 +486,29 @@ pub fn wrap_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn panels_fill_terminal_and_share_divider() {
+        let mut screen = Screen::new(Mode::Help, "Help".into(), String::new(), false);
+        let area = Rect::new(0, 0, 120, 40);
+        for placement in [Placement::Left, Placement::Top] {
+            screen.placement = placement;
+            let regions = panels(area, &screen, false);
+            assert!(regions.footer.is_empty());
+            assert_eq!(regions.preview.right(), area.right());
+            assert_eq!(regions.preview.bottom(), area.bottom());
+            if placement == Placement::Left {
+                assert_eq!(regions.selector.right(), regions.preview.x);
+                assert_eq!(regions.preview_border, Borders::LEFT);
+            } else {
+                assert_eq!(regions.selector.bottom(), regions.preview.y);
+                assert_eq!(regions.preview_border, Borders::TOP);
+            }
+            let regions = panels(area, &screen, true);
+            assert_eq!(regions.footer.height, 1);
+            assert_eq!(regions.preview.bottom(), regions.footer.y);
+        }
+    }
+
     #[test]
     fn wrap_marks_continuations_and_preserves_text_styles() {
         let style = theme::status('A');

@@ -267,7 +267,7 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
                 let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
                     [(started.elapsed().as_millis() / 100 % 10) as usize];
                 terminal.draw(|frame| {
-                    let width = view::preview_width(frame.area(), screen);
+                    let width = view::preview_width(frame.area(), screen, !status.is_empty());
                     if let Some(rows) = rows.filter(|_| pending_reload.is_none()) {
                         if !rendered
                             .as_ref()

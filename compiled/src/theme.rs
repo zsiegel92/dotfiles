@@ -47,9 +47,9 @@ pub fn diff_background(added: bool) -> Style {
 }
 pub fn inline_diff(added: bool) -> Style {
     Style::default().bg(if added {
-        Color::Rgb(48, 77, 56)
+        Color::Rgb(36, 58, 46)
     } else {
-        Color::Rgb(91, 48, 57)
+        Color::Rgb(65, 41, 50)
     })
 }
 pub fn diff_marker(added: bool) -> Style {
