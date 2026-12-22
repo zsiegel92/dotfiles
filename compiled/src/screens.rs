@@ -34,6 +34,7 @@ pub enum BranchView {
     Graph,
 }
 
+#[derive(Clone)]
 pub enum Mode {
     Changes {
         comparison: Comparison,
@@ -79,6 +80,15 @@ pub enum Placement {
     Left,
 }
 
+/// Named data sources that must be resolved again on refresh.
+#[derive(Clone)]
+pub enum ReloadSource {
+    Comparison(String),
+    GraphParent,
+    Reference(String),
+}
+
+#[derive(Clone)]
 pub struct Screen {
     pub mode: Mode,
     pub title: String,
@@ -89,6 +99,9 @@ pub struct Screen {
     pub scroll: usize,
     pub side: bool,
     pub selector: u16,
+    pub hide_legend: bool,
+    pub start_help: bool,
+    pub reload_source: Option<ReloadSource>,
     pub placement: Placement,
     content_cache: HashMap<PathBuf, Option<String>>,
 }
@@ -105,6 +118,9 @@ impl Screen {
             cursor: 0,
             scroll: 0,
             selector: 45,
+            hide_legend: false,
+            start_help: false,
+            reload_source: None,
             placement: Placement::Auto,
             content_cache: HashMap::new(),
         }
@@ -127,12 +143,154 @@ impl Screen {
             .and_then(|&index| self.entries.get(index))
     }
 
+    pub fn reload(&mut self, repo: Option<&Repo>) -> Result<()> {
+        let selection = self.current().map(|entry| entry.search.clone());
+        if let Mode::Branches { branches, .. } = &mut self.mode {
+            *branches = repo
+                .ok_or_else(|| anyhow!("repository required"))?
+                .branches()?;
+        }
+        if let Mode::Changes {
+            comparison,
+            editor_left,
+            ..
+        } = &mut self.mode
+        {
+            if let Some(repo) = repo {
+                let spec = match &self.reload_source {
+                    Some(ReloadSource::Comparison(spec)) => Some(spec.clone()),
+                    Some(ReloadSource::GraphParent) => {
+                        Some(format!("{}..HEAD", repo.current_parent()?.name))
+                    }
+                    _ => None,
+                };
+                if let Some(spec) = spec {
+                    *comparison = repo.compare(&spec)?;
+                    *editor_left = comparison.left.clone();
+                    self.title = spec;
+                } else {
+                    *editor_left = repo
+                        .resolve("HEAD")
+                        .map(Source::Commit)
+                        .unwrap_or(Source::Empty);
+                }
+            }
+        }
+        if let (Mode::Explorer { source, .. }, Some(ReloadSource::Reference(reference))) =
+            (&mut self.mode, &self.reload_source)
+        {
+            *source = Source::Commit(
+                repo.ok_or_else(|| anyhow!("repository required"))?
+                    .resolve(reference)?,
+            );
+        }
+        self.refresh(repo)?;
+        if let Mode::Stage { original, selected } = &mut self.mode {
+            let added = selected
+                .difference(original)
+                .cloned()
+                .collect::<HashSet<_>>();
+            let removed = original
+                .difference(selected)
+                .cloned()
+                .collect::<HashSet<_>>();
+            *original = self
+                .entries
+                .iter()
+                .filter_map(|entry| match &entry.item {
+                    Item::Change(change) if change.staged => Some(change.path.clone()),
+                    _ => None,
+                })
+                .collect();
+            *selected = original.difference(&removed).cloned().collect();
+            selected.extend(self.entries.iter().filter_map(|entry| match &entry.item {
+                Item::Change(change) if added.contains(&change.path) => Some(change.path.clone()),
+                _ => None,
+            }));
+        }
+
+        if let Some(selected) = selection {
+            if let Some(index) = self
+                .matches
+                .iter()
+                .position(|&i| self.entries[i].search == selected)
+            {
+                self.cursor = index;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn help(&self) -> Self {
+        let mut help = Self::new(Mode::Help, "Shortcuts".into(), String::new(), false);
+        let mut add = |key: &str, label: &str, description: String| {
+            help.entries.push(Entry {
+                label: format!("{key}  {label}"),
+                search: format!("{key} {label} {description}"),
+                item: Item::Help,
+                preview: Preview::Text(description),
+            });
+        };
+        for shortcut in crate::shortcuts::GLOBAL {
+            add(
+                &format!("Ctrl-{}", shortcut.key.to_ascii_uppercase()),
+                shortcut.label,
+                format!(
+                    "{}
+CLI: {}",
+                    shortcut.description, shortcut.flag
+                ),
+            );
+        }
+        if !matches!(self.mode, Mode::Changes { .. }) {
+            for shortcut in self.local_header().split(" · ") {
+                if let Some((key, label)) = shortcut.split_once(": ") {
+                    if key == "ctrl-w" && matches!(self.mode, Mode::Branches { .. }) {
+                        add(key, label, crate::pull_request::HELP.into());
+                    } else {
+                        add(key, label, label.to_owned());
+                    }
+                }
+            }
+        }
+        if matches!(self.mode, Mode::Changes { .. }) {
+            add(
+                "Ctrl-R",
+                "layout",
+                "Switch the selector between top and left. Ctrl-S restores automatic placement."
+                    .into(),
+            );
+            for line in include_str!("../../bin/helpers/gscode_shortcuts.tsv")
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+            {
+                let fields: Vec<_> = line.split('\t').collect();
+                if fields.len() >= 5
+                    && !fields[1].starts_with("Ctrl-J")
+                    && !fields[1].starts_with("Ctrl-L")
+                {
+                    add(
+                        &fields[1].replace("@open_stay@", "Alt-Enter / Ctrl-Enter"),
+                        fields[3],
+                        fields[4].replace("last / first", "first / last"),
+                    );
+                }
+            }
+        }
+        help.refilter(None);
+        help
+    }
+
     pub fn refresh(&mut self, repo: Option<&Repo>) -> Result<()> {
         let mut entries = Vec::new();
         match &self.mode {
             Mode::Changes { comparison, .. } => {
                 let repo = repo.ok_or_else(|| anyhow!("repository required"))?;
-                for change in repo.changes_with_stats(comparison, true)? {
+                let mut changes = repo.changes_with_stats(comparison, true)?;
+                changes.sort_by_key(|change| {
+                    std::cmp::Reverse(change.stats.map_or(0, |(a, d)| a + d))
+                });
+                for change in changes {
                     let display = pathdiff::diff_paths(
                         repo.root.join(&change.path),
                         std::env::current_dir()?,
@@ -231,11 +389,7 @@ impl Screen {
                                     .map(|&j| branches[j].name.as_str())
                                     .collect::<Vec<_>>()
                                     .join(", ");
-                                let label = format!(
-                                    "{}{}",
-                                    if branch.current { "* " } else { "" },
-                                    branch.name
-                                );
+                                let label = format!("{}{}", branch.marker(), branch.name);
                                 let label = if *view == BranchView::Handmade {
                                     let lane = if let Some(lane) =
                                         lanes.iter().position(|&idx| idx == i)
@@ -355,7 +509,7 @@ impl Screen {
                 }
                 files.sort_by_key(|(path, _)| path.to_string_lossy().to_lowercase());
                 if *sort != 0 && *source == Source::Worktree {
-                    files.sort_by_key(|(path, _)| {
+                    files.sort_by_cached_key(|(path, _)| {
                         std::cmp::Reverse(std::fs::symlink_metadata(path).ok().and_then(|meta| {
                             if *sort == 1 {
                                 meta.modified().ok()
@@ -462,32 +616,7 @@ impl Screen {
                 }
             }
             Mode::Pager { .. } => return Ok(()),
-            Mode::Help => {
-                entries.push(Entry {
-                    label: "Ctrl-R  picker layout".into(),
-                    search: "Ctrl-R picker layout top left".into(),
-                    item: Item::Help,
-                    preview: Preview::Text("Switch the picker and preview between stacked and left/right layouts. Ctrl-S selects the default for the new diff mode.".into()),
-                });
-                for text in include_str!("../../bin/helpers/gscode_shortcuts.tsv")
-                    .lines()
-                    .filter(|line| !line.starts_with('#'))
-                {
-                    let text = text
-                        .replace("@open_stay@", "Alt-Enter / Ctrl-Enter")
-                        .replace("@diff_sides@", "selected versions")
-                        .replace("@search_target@", "filename / content");
-                    let fields: Vec<_> = text.split('\t').collect();
-                    if fields.len() >= 5 {
-                        entries.push(Entry {
-                            label: format!("{}  {}", fields[1], fields[3]),
-                            search: format!("{} {}", fields[1], fields[3]),
-                            item: Item::Help,
-                            preview: Preview::Text(fields[4].into()),
-                        });
-                    }
-                }
-            }
+            Mode::Help => return Ok(()),
         }
         self.content_cache.clear();
         self.entries = entries;
@@ -555,10 +684,19 @@ impl Screen {
         self.scroll = 0;
     }
 
-    pub fn header(&self) -> &'static str {
+    pub fn header(&self) -> String {
+        let global = crate::shortcuts::GLOBAL
+            .iter()
+            .map(|s| format!("ctrl-{}: {}", s.key, s.label))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        format!("{} · {global}", self.local_header())
+    }
+
+    fn local_header(&self) -> &'static str {
         match self.mode {
-            Mode::Changes {..} => "enter: code · alt-enter: open+stay · ctrl-d: code --diff · ctrl-y: browse folder · ctrl-p: current file · ctrl-s: side-by-side · ctrl-t: filter · ctrl-w: search · ctrl-x: copy · ctrl-o/h: pager · ctrl-j/k: resize · ctrl-r: layout · ctrl-l: shortcuts",
-            Mode::Branches {..} => "enter: select branch · ctrl-enter: switch+stay · ctrl-g/f/h/y: views · ctrl-w: MR · ctrl-b: copy branch · ctrl-x: copy range",
+            Mode::Changes {..} => "enter: code · alt-enter: open+stay · ctrl-d: code --diff · ctrl-y: browse folder · ctrl-p: current file · ctrl-s: side-by-side · ctrl-t: filter · ctrl-w: search · ctrl-x: copy · ctrl-o/h: pager · ctrl-r: layout",
+            Mode::Branches {..} => "enter: select branch · alt/ctrl-enter: switch+stay · ctrl-g/f/h/y: views · ctrl-w: PR · ctrl-b: copy branch · ctrl-x: copy range",
             Mode::Explorer {..} => "enter: open · esc: up · ctrl-x: copy · ctrl-t: recurse · ctrl-s: sort",
             Mode::History {..} => "enter: open · alt-enter: open+stay · ctrl-d: code --diff · ctrl-s: side-by-side",
             Mode::Stage {..} => "tab: toggle · ctrl-a: select all · enter/alt-enter: apply · ctrl-c: cancel",

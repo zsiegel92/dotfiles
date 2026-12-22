@@ -31,7 +31,11 @@ fn panels(area: Rect, screen: &Screen) -> Panels {
     let (selector, preview) = match screen.placement(body.width) {
         Placement::Top => {
             // Fit small filtered lists, reserving the rest for the preview.
-            let legend = legend_lines(screen.header(), body.width.saturating_sub(2)).len() as u16;
+            let legend = if screen.hide_legend {
+                0
+            } else {
+                legend_lines(&screen.header(), body.width.saturating_sub(2)).len() as u16
+            };
             let overhead = legend.saturating_add(3);
             let desired =
                 overhead.saturating_add(screen.matches.len().min(u16::MAX as usize) as u16);
@@ -70,9 +74,9 @@ fn title(screen: &Screen) -> String {
             ..
         } => format!(
             "{} · {} · {}",
-            current.display(),
             if *recursive { "recursive" } else { "shallow" },
-            ["name", "modified", "added"][*sort]
+            ["name", "modified", "added"][*sort],
+            current.display()
         ),
         Mode::Changes { filter, .. } => format!(
             "{} · {}",
@@ -141,6 +145,9 @@ fn entry_line(entry: &Entry, mode: &Mode, indices: &[u32]) -> Line<'static> {
             matches!(mode, Mode::Changes { .. }),
         ),
         Item::File(_, true) => vec![Span::styled(entry.label.clone(), theme::accent())],
+        Item::Branch(_) if entry.label.contains("× ") => {
+            vec![Span::styled(entry.label.clone(), theme::status('M'))]
+        }
         Item::Branch(_) if entry.label.contains("* ") => {
             vec![Span::styled(entry.label.clone(), theme::accent())]
         }
@@ -244,7 +251,11 @@ fn draw_selector(frame: &mut Frame, screen: &Screen, area: Rect) {
     if inner.is_empty() {
         return;
     }
-    let legend = legend_lines(screen.header(), inner.width);
+    let legend = if screen.hide_legend {
+        vec![]
+    } else {
+        legend_lines(&screen.header(), inner.width)
+    };
     let header_height = (legend.len() as u16).min(inner.height.saturating_sub(2));
     let parts = Layout::vertical([
         Constraint::Length(1),
@@ -358,4 +369,138 @@ pub fn draw(
         Paragraph::new(status).style(theme::status('M')),
         regions.footer,
     );
+}
+
+/// Wrap styled preview text into physical rows, preferring whitespace breaks.
+/// Continuation indentation and the marker are shared by both diff layouts.
+pub fn wrap_spans(
+    spans: crate::highlight::CodeLine,
+    width: usize,
+    base: ratatui::style::Style,
+    gutter: usize,
+    pad: bool,
+) -> Vec<crate::highlight::CodeLine> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let width = width.max(1);
+    let len = spans.iter().map(|span| span.content.width()).sum::<usize>();
+    if len <= width {
+        let mut spans = spans;
+        if pad && len < width {
+            spans.push(Span::styled(" ".repeat(width - len), base));
+        }
+        return vec![spans];
+    }
+    let glyphs: Vec<_> = spans
+        .iter()
+        .flat_map(|span| {
+            span.content
+                .graphemes(true)
+                .map(move |glyph| (glyph, span.style, glyph.width()))
+        })
+        .collect();
+    let indent = if width > 5 {
+        (gutter + 2).min(width - 4)
+    } else {
+        0
+    };
+    let marker = "↵";
+    let marker_width = marker.width();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut remaining = len;
+    while start < glyphs.len() {
+        let prefix_width = if start > 0 { indent } else { 0 };
+        let mut used = prefix_width;
+        // Reserve a column for the marker only if the remaining text wraps.
+        let limit = if remaining + prefix_width > width && width > marker_width {
+            width - marker_width
+        } else {
+            width
+        };
+        let mut end = start;
+        let mut checkpoint = None;
+        while end < glyphs.len() {
+            let (glyph, _, size) = glyphs[end];
+            if used + size > limit && end > start {
+                break;
+            }
+            used += size;
+            end += 1;
+            if glyph.chars().all(char::is_whitespace) {
+                checkpoint = Some((end, used));
+            }
+        }
+        if end < glyphs.len() {
+            if let Some((boundary, boundary_width)) = checkpoint {
+                // Avoid creating a mostly empty row when an identifier exceeds the panel width.
+                if boundary_width >= width / 2 {
+                    end = boundary;
+                    used = boundary_width;
+                }
+            }
+        }
+        let mut line = Vec::<Span<'static>>::new();
+        if prefix_width > 0 {
+            line.push(Span::styled(" ".repeat(prefix_width), base));
+        }
+        for &(glyph, style, _) in &glyphs[start..end] {
+            if let Some(last) = line.last_mut().filter(|s| s.style == style) {
+                last.content.to_mut().push_str(glyph);
+            } else {
+                line.push(Span::styled(glyph.to_owned(), style));
+            }
+        }
+        remaining -= used - prefix_width;
+        let wraps = end < glyphs.len() && used + marker_width <= width;
+        if wraps {
+            let padding = width - used - marker_width;
+            if padding > 0 {
+                line.push(Span::styled(" ".repeat(padding), base));
+            }
+            line.push(Span::styled(
+                marker,
+                base.patch(theme::muted())
+                    .add_modifier(ratatui::style::Modifier::DIM),
+            ));
+        } else if pad && used < width {
+            line.push(Span::styled(" ".repeat(width - used), base));
+        }
+        lines.push(line);
+        start = end;
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wrap_marks_continuations_and_preserves_text_styles() {
+        let style = theme::status('A');
+        let rows = wrap_spans(
+            vec![Span::styled("alpha beta gamma", style)],
+            10,
+            Default::default(),
+            0,
+            false,
+        );
+        assert!(rows.len() > 1);
+        for row in &rows[..rows.len() - 1] {
+            assert_eq!(row.last().unwrap().content, "↵");
+            assert_eq!(
+                row.iter().map(|span| span.content.width()).sum::<usize>(),
+                10
+            );
+        }
+        assert_eq!(rows[1][0].content, "  ");
+        assert!(!rows
+            .last()
+            .unwrap()
+            .iter()
+            .any(|span| span.content.contains('↵')));
+        assert!(rows
+            .iter()
+            .all(|row| row.iter().map(|span| span.content.width()).sum::<usize>() <= 10));
+        assert!(rows[1].iter().any(|span| span.style == style));
+    }
 }

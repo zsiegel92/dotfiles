@@ -63,14 +63,25 @@ fn arrow_from_csi(sequence: &str) -> Option<KeyEvent> {
         _ => return None,
     };
     match body {
-        "[" | "[1;3" | "[1;9" => Some(option_arrow(code, false)),
-        "[1;2" | "[1;4" | "[1;10" | "[1;12" => Some(option_arrow(code, true)),
+        "[" | "[1;3" | "[1;9" | "[3" | "[9" => Some(option_arrow(code, false)),
+        "[1;2" | "[1;4" | "[1;10" | "[1;12" | "[4" | "[10" => Some(option_arrow(code, true)),
         _ => None,
     }
 }
 
 fn translate_option_key(key: KeyEvent, pending: &mut VecDeque<KeyEvent>) -> Result<KeyEvent> {
     if key.code != KeyCode::Esc {
+        // Some macOS terminal mappings send Meta-p/n for Option arrows.
+        if key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::META | KeyModifiers::SUPER)
+        {
+            match key.code {
+                KeyCode::Char('p') => return Ok(option_arrow(KeyCode::Up, false)),
+                KeyCode::Char('n') => return Ok(option_arrow(KeyCode::Down, false)),
+                _ => {}
+            }
+        }
         return Ok(key);
     }
     // iTerm and some macOS terminals send Option-Up as ESC ESC [ A. Crossterm
@@ -78,6 +89,9 @@ fn translate_option_key(key: KeyEvent, pending: &mut VecDeque<KeyEvent>) -> Resu
     let Some(first) = read_pressed_key(OPTION_LOOKAHEAD)? else {
         return Ok(key);
     };
+    if first.code == KeyCode::Enter {
+        return Ok(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+    }
     if matches!(
         first.code,
         KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
@@ -162,6 +176,12 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
     let result = (|| {
         let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
         let mut stack = vec![first];
+        if stack[0].start_help {
+            let mut help = stack[0].help();
+            help.hide_legend = stack[0].hide_legend;
+            help.selector = stack[0].selector;
+            stack.push(help);
+        }
         let worker = Worker::new(repo.map(Repo::worker_handle).transpose()?);
         let mut generation = 0;
         let mut active = None;
@@ -170,8 +190,33 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
         let mut status = String::new();
         let mut redraw = true;
         let mut pending_keys = VecDeque::new();
+        let mut reload_keys = VecDeque::new();
+        let mut pending_reload: Option<std::sync::mpsc::Receiver<Result<Screen>>> = None;
         let started = Instant::now();
         loop {
+            if let Some(receiver) = &pending_reload {
+                match receiver.try_recv() {
+                    Ok(result) => {
+                        pending_reload = None;
+                        pending_keys.append(&mut reload_keys);
+                        match result {
+                            Ok(screen) => *stack.last_mut().unwrap() = screen,
+                            Err(error) => status = format!("{error:#}"),
+                        }
+                        generation += 1;
+                        cache.clear();
+                        active = None;
+                        redraw = true;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        pending_reload = None;
+                        pending_keys.append(&mut reload_keys);
+                        status = "Reload worker disconnected".into();
+                        redraw = true;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
             let screen = stack.last_mut().unwrap();
             let request = requested(screen, repo);
             if active != request {
@@ -217,13 +262,13 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
                 }
             }
             let rows = active.as_ref().and_then(|p| cache.peek(p));
-            let loading = active.is_some() && rows.is_none();
+            let loading = pending_reload.is_some() || active.is_some() && rows.is_none();
             if redraw {
                 let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
                     [(started.elapsed().as_millis() / 100 % 10) as usize];
                 terminal.draw(|frame| {
                     let width = view::preview_width(frame.area(), screen);
-                    if let Some(rows) = rows {
+                    if let Some(rows) = rows.filter(|_| pending_reload.is_none()) {
                         if !rendered
                             .as_ref()
                             .is_some_and(|(w, side, _)| *w == width && *side == screen.side)
@@ -254,13 +299,35 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
                     redraw = loading;
                     continue;
                 }
-                let Some(key) = pressed_key(event::read()?) else {
+                let input = event::read()?;
+                if matches!(input, Event::Resize(..)) {
+                    redraw = true;
+                    continue;
+                }
+                let Some(key) = pressed_key(input) else {
                     continue;
                 };
                 key
             };
             let key = translate_option_key(key, &mut pending_keys)?;
             redraw = true;
+            if pending_reload.is_some() {
+                if key.code == KeyCode::Esc
+                    || (key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL))
+                {
+                    pending_reload = None;
+                    reload_keys.clear();
+                    stack.pop();
+                    if stack.is_empty() {
+                        break;
+                    }
+                    active = None;
+                } else {
+                    reload_keys.push_back(key);
+                }
+                continue;
+            }
             status.clear();
             if let Mode::Pager { changeset: false } = stack.last().unwrap().mode {
                 if let event::KeyCode::Char(direction @ ('n' | 'N')) = key.code {
@@ -287,16 +354,50 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
                 }
             }
             match handle(stack.last_mut().unwrap(), key, repo, cwd) {
-                Ok(Action::Stay) => {}
+                Ok(Action::Stay) => {
+                    if crate::shortcuts::keyboard(key).is_some() {
+                        let current = stack.last().unwrap();
+                        let (selector, hide_legend) = (current.selector, current.hide_legend);
+                        for screen in &mut stack {
+                            screen.selector = selector;
+                            screen.hide_legend = hide_legend;
+                        }
+                    }
+                }
                 Ok(Action::Pop) => {
                     stack.pop();
                     if stack.is_empty() {
                         break;
                     }
                 }
-                Ok(Action::Push(screen)) => stack.push(*screen),
+                Ok(Action::Push(mut screen)) => {
+                    let parent = stack.last().unwrap();
+                    screen.hide_legend = parent.hide_legend;
+                    screen.selector = parent.selector;
+                    stack.push(*screen);
+                }
                 Ok(Action::Refresh) => {
-                    if let Err(error) = stack.last_mut().unwrap().refresh(repo) {
+                    terminal.draw(|frame| {
+                        view::draw(
+                            frame,
+                            stack.last_mut().unwrap(),
+                            None,
+                            true,
+                            "⠋",
+                            "Refreshing…",
+                        );
+                    })?;
+                    let screen = stack.last_mut().unwrap();
+                    if matches!(screen.mode, Mode::Explorer { .. }) {
+                        let mut next = screen.clone();
+                        let worker_repo = repo.map(Repo::worker_handle).transpose()?;
+                        let (send, receive) = std::sync::mpsc::channel();
+                        pending_reload = Some(receive);
+                        std::thread::spawn(move || {
+                            let result = next.reload(worker_repo.as_ref()).map(|()| next);
+                            let _ = send.send(result);
+                        });
+                    } else if let Err(error) = screen.reload(repo) {
                         status = format!("{error:#}");
                     }
                     generation += 1;

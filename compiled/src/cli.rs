@@ -1,6 +1,6 @@
 use crate::{
     repo::{branch_tree, Comparison, Repo, Source},
-    screens::{change_screen, explorer, BranchView, Item, Mode, Placement, Screen},
+    screens::{change_screen, explorer, BranchView, Item, Mode, Placement, ReloadSource, Screen},
 };
 use anyhow::{bail, Context, Result};
 use std::{
@@ -17,7 +17,7 @@ fn command_help(command: &str) {
             println!("--layout auto|top|left; Ctrl-R switches layout, Ctrl-S resets the default.");
             for line in include_str!("../../bin/helpers/gscode_shortcuts.tsv").lines().filter(|line| !line.starts_with('#')) {
                 let fields: Vec<_> = line.split('\t').collect();
-                if fields.len() >= 5 {println!("{}: {}", fields[1].replace("@open_stay@", "Alt-Enter / Ctrl-Enter"), fields[4]);}
+                if fields.len() >= 5 {println!("{}: {}", fields[1].replace("@open_stay@", "Alt-Enter / Ctrl-Enter"), fields[4].replace("last / first", "first / last"));}
             }
         }
         "gbs" | "gbscode" => println!("Usage: {command} [-g|--graph|--tree|-f|--full-dag|-h|--handmade-dag|-y|--git-graph] [-a|--all-ancestry] [--start-branch BRANCH] [query]"),
@@ -28,6 +28,17 @@ fn command_help(command: &str) {
         "restack-cmds" => println!("Usage: restack-cmds [--push|--no-push]\nPrint descendant tree and restack commands."),
         "gsadd" => println!("Usage: gsadd [query]\nTab: toggle; Ctrl-A: select all; Enter: apply; Ctrl-C: cancel."),
         _ => println!("{HELP}"),
+    }
+    for shortcut in crate::shortcuts::GLOBAL {
+        println!(
+            "Ctrl-{}  {}  {}",
+            shortcut.key.to_ascii_uppercase(),
+            shortcut.flag,
+            shortcut.description
+        );
+    }
+    if matches!(command, "gbs" | "gbscode") {
+        println!("{}", crate::pull_request::HELP);
     }
 }
 
@@ -103,7 +114,12 @@ pub fn start(
     let mut checkout = false;
     let mut explicit = false;
     let mut push = true;
+    let mut globals = Vec::new();
     while let Some(arg) = args.next() {
+        if let Some(command) = crate::shortcuts::flag(&arg) {
+            globals.push(command);
+            continue;
+        }
         let (key, inline) = arg
             .split_once('=')
             .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
@@ -176,6 +192,11 @@ pub fn start(
         }
     }
     let query = query.join(" ");
+    let reference = if command == "fze" {
+        value.clone()
+    } else {
+        None
+    };
     let screen = match command {
         "gdn" => {
             let repo = require()?;
@@ -210,19 +231,7 @@ pub fn start(
         "gscode" => {
             let repo = require()?;
             if graph {
-                let branches = repo.branches()?;
-                let current = branches
-                    .iter()
-                    .find(|b| b.current)
-                    .context("no current branch")?;
-                value = Some(
-                    branches[*current
-                        .parents
-                        .first()
-                        .context("no inferred parent branch")?]
-                    .name
-                    .clone(),
-                );
+                value = Some(repo.current_parent()?.name);
             }
             if let Some(spec) = value {
                 if explicit {
@@ -332,6 +341,25 @@ pub fn start(
     };
     let mut screen = screen;
     screen.placement = placement;
+    if matches!(screen.mode, Mode::Changes { .. }) && screen.title != "Working tree" {
+        screen.reload_source = Some(if graph {
+            ReloadSource::GraphParent
+        } else {
+            ReloadSource::Comparison(screen.title.clone())
+        });
+    }
+    if let Some(reference) = reference {
+        screen.reload_source = Some(ReloadSource::Reference(reference));
+    }
+    use crate::shortcuts::Command;
+    for command in globals.iter().copied() {
+        match command {
+            Command::Refresh | Command::Shortcuts => {}
+            Command::HideLegend => screen.hide_legend = true,
+            Command::Shrink => screen.selector = screen.selector.saturating_sub(5).max(15),
+            Command::Grow => screen.selector = (screen.selector + 5).min(75),
+        }
+    }
     screen.refresh(repo)?;
     if let Mode::Stage { original, selected } = &mut screen.mode {
         if screen.entries.is_empty() {
@@ -355,6 +383,12 @@ pub fn start(
         ) {
             screen.cursor = index;
         }
+    }
+    if globals.contains(&Command::Refresh) {
+        screen.reload(repo)?;
+    }
+    if globals.contains(&Command::Shortcuts) {
+        screen.start_help = true;
     }
     Ok(Some(screen))
 }

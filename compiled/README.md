@@ -36,7 +36,7 @@ Comment out the override line and open a new shell to return to the Unix-style c
 | `gtree` / `gtreec` | Print the same local branch tree as gbs -g, or copy it to the clipboard. |
 | `gsadd [query]` | Stage picker with staged files preselected, Tab toggling and Ctrl-A selection. Apply or cancel with the original keys. |
 
-The pickers use the original Ctrl-letter shortcuts. Alt-Enter works for open/switch-and-stay, as does Ctrl-Enter when the terminal sends a distinct modified Enter event. Ctrl-J is the branch switch-and-stay fallback. Arrow and modified-arrow navigation, Esc and Ctrl-C work within the nested screens.
+The pickers share Ctrl-letter shortcuts. Alt-Enter works for open/switch-and-stay, as does Ctrl-Enter when the terminal sends a distinct modified Enter event. Ctrl-J and Ctrl-K resize the selector in every picker. Arrow and modified-arrow navigation, Esc and Ctrl-C work within the nested screens.
 
 ## Layout and colors
 
@@ -117,3 +117,19 @@ uv run --script ../profile_pickers --repo /path/to/repo --json /tmp/picker-profi
 ```
 
 See [BENCHMARKS.md](BENCHMARKS.md) for the measured backend and release-profile experiments.
+
+### Shared picker controls
+
+| Key | CLI flag | Action |
+| --- | --- | --- |
+| Ctrl-E | `--refresh` | Reload the source and preview, preserving the selected item when available. |
+| Ctrl-L | `--shortcuts` | Open the searchable shortcut guide. |
+| Ctrl-V | `--hide-legend` | Toggle the compact legend. |
+| Ctrl-J | `--shrink-selector` | Decrease selector size by 5%. |
+| Ctrl-K | `--grow-selector` | Increase selector size by 5%. |
+
+Ctrl-U clears the query. In gscode, Option-Up jumps to the first match and Option-Down jumps to the last. Shift-Up/Down scrolls the preview. The initial file order is descending diff size, and a filename query ranks fuzzy matches. Branch rows use `*` for the current checkout and `×` for another worktree's checkout.
+
+Global shortcut metadata lives in `src/shortcuts.rs`. The shared styled wrapping renderer is `view::wrap_spans`, and the inline diff palette is defined in `theme::inline_diff`.
+
+Ctrl-W in gbs and gbscode opens the selected branch's pull request. Set `FZ_PR_PROVIDER` to `github`, `gitlab`, or `stash` (Bitbucket Server/Data Center). The default infers the provider from the origin host and otherwise uses GitLab. Install `gh` or `glab` for direct PR lookup on GitHub or GitLab. Stash uses the outgoing pull-request REST endpoint and optionally authenticates with `FZ_STASH_TOKEN`. Browser-based branch-filtered lists are available as a fallback. For self-hosted instances use `FZ_GITHUB_URL`, `FZ_GITLAB_URL`, or `FZ_STASH_URL` (the web server base URL including any context path). For Stash, `FZ_STASH_PROJECT` and `FZ_STASH_REPO` override the project key and repository slug inferred from origin.

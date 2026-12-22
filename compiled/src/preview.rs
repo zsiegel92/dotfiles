@@ -2,12 +2,10 @@ use crate::{
     highlight::{self, CodeLine, Highlighter},
     repo::{Comparison, Repo, Source},
     theme,
+    view::wrap_spans,
 };
 use anyhow::Result;
-use ratatui::{
-    style::Style,
-    text::{Line, Span},
-};
+use ratatui::text::{Line, Span};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -152,18 +150,32 @@ fn diff_lines(
                 a += 1;
                 b += 1;
             }
-            for i in edit.before.clone() {
-                rows.push(Row::Removed {
-                    number: i as usize + 1,
-                    code: styled(&old_styles, &diff.old, i),
-                });
+            let mut removed: Vec<_> = edit
+                .before
+                .clone()
+                .map(|i| styled(&old_styles, &diff.old, i))
+                .collect();
+            let mut added: Vec<_> = edit
+                .after
+                .clone()
+                .map(|i| styled(&new_styles, &diff.new, i))
+                .collect();
+            for (left, right) in removed.iter_mut().zip(&mut added) {
+                crate::text_diff::highlight_inline(left, right);
             }
-            for i in edit.after.clone() {
-                rows.push(Row::Added {
-                    number: i as usize + 1,
-                    code: styled(&new_styles, &diff.new, i),
-                });
-            }
+            rows.extend(
+                edit.before
+                    .clone()
+                    .zip(removed)
+                    .map(|(i, code)| Row::Removed {
+                        number: i as usize + 1,
+                        code,
+                    }),
+            );
+            rows.extend(edit.after.clone().zip(added).map(|(i, code)| Row::Added {
+                number: i as usize + 1,
+                code,
+            }));
             a = edit.before.end;
             b = edit.after.end;
         }
@@ -547,69 +559,6 @@ fn columns(
             Line::from(spans)
         })
         .collect()
-}
-
-// Wrap styled text once into physical rows. Both side-by-side and unified
-// previews use this helper, so resizing never destroys token colors.
-fn wrap_spans(
-    spans: CodeLine,
-    width: usize,
-    base: Style,
-    indent: usize,
-    pad: bool,
-) -> Vec<CodeLine> {
-    use unicode_segmentation::UnicodeSegmentation;
-    use unicode_width::UnicodeWidthStr;
-    // Ordinary short lines need no per-character work.
-    let len = spans.iter().map(|span| span.content.width()).sum::<usize>();
-    if len <= width {
-        let mut spans = spans;
-        if pad && len < width {
-            spans.push(Span::styled(" ".repeat(width - len), base));
-        }
-        return vec![spans];
-    }
-    let mut lines = vec![Vec::new()];
-    let mut used = 0;
-    for span in spans {
-        let style = span.style;
-        let mut text = String::new();
-        for grapheme in span.content.graphemes(true) {
-            let size = grapheme.width();
-            if used + size > width && used > indent {
-                if !text.is_empty() {
-                    lines
-                        .last_mut()
-                        .unwrap()
-                        .push(Span::styled(std::mem::take(&mut text), style));
-                }
-                if pad {
-                    lines
-                        .last_mut()
-                        .unwrap()
-                        .push(Span::styled(" ".repeat(width.saturating_sub(used)), base));
-                }
-                lines.push(if indent > 0 {
-                    vec![Span::styled(" ".repeat(indent), base)]
-                } else {
-                    vec![]
-                });
-                used = indent;
-            }
-            text.push_str(grapheme);
-            used += size;
-        }
-        if !text.is_empty() {
-            lines.last_mut().unwrap().push(Span::styled(text, style));
-        }
-    }
-    if pad {
-        lines
-            .last_mut()
-            .unwrap()
-            .push(Span::styled(" ".repeat(width.saturating_sub(used)), base));
-    }
-    lines
 }
 
 #[cfg(test)]

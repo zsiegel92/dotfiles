@@ -5,7 +5,6 @@ use gix::{
 };
 pub type Oid = gix::ObjectId;
 use std::{
-    cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     num::NonZeroUsize,
     path::{Path, PathBuf},
@@ -40,7 +39,20 @@ pub struct Branch {
     pub name: String,
     pub oid: Oid,
     pub current: bool,
+    pub other_worktree: bool,
     pub parents: Vec<usize>,
+}
+
+impl Branch {
+    pub fn marker(&self) -> &'static str {
+        if self.current {
+            "* "
+        } else if self.other_worktree {
+            "× "
+        } else {
+            ""
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -54,7 +66,7 @@ type ChangeCache = Arc<Mutex<lru::LruCache<Comparison, Vec<Change>>>>;
 pub struct Repo {
     pub git: Repository,
     pub root: PathBuf,
-    dates: RefCell<HashMap<Oid, HashMap<PathBuf, FileDates>>>,
+    dates: Arc<Mutex<HashMap<Oid, HashMap<PathBuf, FileDates>>>>,
     changes: ChangeCache,
 }
 
@@ -69,7 +81,7 @@ impl Repo {
         Ok(Self {
             git,
             root,
-            dates: RefCell::new(HashMap::new()),
+            dates: Arc::new(Mutex::new(HashMap::new())),
             changes: Arc::new(Mutex::new(lru::LruCache::new(
                 NonZeroUsize::new(32).unwrap(),
             ))),
@@ -79,6 +91,7 @@ impl Repo {
     pub fn worker_handle(&self) -> Result<Self> {
         let mut worker = Self::discover(&self.root)?;
         worker.changes = Arc::clone(&self.changes);
+        worker.dates = Arc::clone(&self.dates);
         Ok(worker)
     }
 
@@ -462,9 +475,36 @@ impl Repo {
             .map(|id| id.detach()))
     }
 
+    pub fn current_parent(&self) -> Result<Branch> {
+        let branches = self.branches()?;
+        let current = branches
+            .iter()
+            .find(|b| b.current)
+            .context("no current branch")?;
+        Ok(branches[*current
+            .parents
+            .first()
+            .context("no inferred parent branch")?]
+        .clone())
+    }
+
     pub fn branches(&self) -> Result<Vec<Branch>> {
         let mut branches = Vec::new();
         let head = self.git.head_name()?;
+        let mut checked_out = HashSet::new();
+        for worktree in self.git.worktrees()? {
+            if let Ok(repo) = worktree.into_repo_with_possibly_inaccessible_worktree() {
+                if let Ok(Some(name)) = repo.head_name() {
+                    checked_out.insert(name.to_string());
+                }
+            }
+        }
+        // Include the main worktree when invoked from a linked worktree.
+        if let Ok(main) = gix::open(self.git.common_dir()) {
+            if let Ok(Some(name)) = main.head_name() {
+                checked_out.insert(name.to_string());
+            }
+        }
         let refs = self.git.references()?;
         for reference in refs.local_branches()? {
             let mut branch = reference?;
@@ -472,11 +512,13 @@ impl Repo {
             let current = head
                 .as_ref()
                 .is_some_and(|head| head.as_ref() == branch.name());
+            let other_worktree = !current && checked_out.contains(&branch.name().to_string());
             let oid = branch.peel_to_commit()?.id;
             branches.push(Branch {
                 name,
                 oid,
                 current,
+                other_worktree,
                 parents: vec![],
             });
         }
@@ -549,7 +591,7 @@ impl Repo {
                         *index,
                         format!(
                             "{prefix}{}{}",
-                            if branches[*index].current { "* " } else { "" },
+                            branches[*index].marker(),
                             branches[*index].name
                         ),
                     ));
@@ -570,7 +612,7 @@ impl Repo {
     }
 
     pub fn file_dates(&self, oid: Oid, paths: &[PathBuf]) -> Result<Vec<FileDates>> {
-        let mut cache = self.dates.borrow_mut();
+        let mut cache = self.dates.lock().unwrap();
         if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(oid) {
             let mut dates = HashMap::<PathBuf, FileDates>::new();
             let walk = self
@@ -670,11 +712,7 @@ pub fn branch_tree(branches: &[Branch], root: Option<usize>) -> Vec<(usize, Stri
         let branch = &branches[i];
         out.push((
             i,
-            format!(
-                "{prefix}{connector}{}{}",
-                if branch.current { "* " } else { "" },
-                branch.name
-            ),
+            format!("{prefix}{connector}{}{}", branch.marker(), branch.name),
         ));
         for (pos, child) in children[i].iter().enumerate() {
             let last = pos + 1 == children[i].len();

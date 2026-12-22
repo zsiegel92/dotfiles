@@ -82,9 +82,79 @@ impl<'a> TextDiff<'a> {
     }
 }
 
+/// Mark changed graphemes within an aligned replacement pair, retaining syntax colors.
+/// Bounded to ordinary source lines so generated/minified files remain cheap.
+pub fn highlight_inline(
+    old: &mut crate::highlight::CodeLine,
+    new: &mut crate::highlight::CodeLine,
+) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let text = |line: &crate::highlight::CodeLine| {
+        line.iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>()
+    };
+    let before = text(old);
+    let after = text(new);
+    if before.len() + after.len() > 8192 || before.is_empty() || after.is_empty() {
+        return;
+    }
+    let mut input = InternedInput::default();
+    input.update_before(before.graphemes(true));
+    input.update_after(after.graphemes(true));
+    let diff = Diff::compute(Algorithm::Myers, &input);
+    let mut left = vec![false; input.before.len()];
+    let mut right = vec![false; input.after.len()];
+    for hunk in diff.hunks() {
+        left[hunk.before.start as usize..hunk.before.end as usize].fill(true);
+        right[hunk.after.start as usize..hunk.after.end as usize].fill(true);
+    }
+    // Completely unrelated lines already have the appropriate whole-line color.
+    if left.iter().all(|v| *v) || right.iter().all(|v| *v) {
+        return;
+    }
+    fn apply(line: &mut crate::highlight::CodeLine, marks: &[bool], added: bool) {
+        use ratatui::text::Span;
+        let mut index = 0;
+        let mut result = Vec::<Span<'static>>::new();
+        for span in std::mem::take(line) {
+            for glyph in span.content.graphemes(true) {
+                let style = if marks.get(index).copied().unwrap_or(false) {
+                    span.style.patch(crate::theme::inline_diff(added))
+                } else {
+                    span.style
+                };
+                if let Some(last) = result.last_mut().filter(|s| s.style == style) {
+                    last.content.to_mut().push_str(glyph);
+                } else {
+                    result.push(Span::styled(glyph.to_owned(), style));
+                }
+                index += 1;
+            }
+        }
+        *line = result;
+    }
+    apply(old, &left, false);
+    apply(new, &right, true);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_replacement_preserves_unmodified_syntax() {
+        let style = crate::theme::syntax("keyword");
+        let mut old = vec![ratatui::text::Span::styled("return old", style)];
+        let mut new = vec![ratatui::text::Span::styled("return new", style)];
+        highlight_inline(&mut old, &mut new);
+        assert_eq!(old[0].content, "return ");
+        assert_eq!(old[0].style, style);
+        assert_eq!(old[1].content, "old");
+        assert_eq!(new[1].content, "new");
+        assert_eq!(new[1].style.fg, style.fg);
+        assert_eq!(new[1].style.bg, crate::theme::inline_diff(true).bg);
+    }
 
     #[test]
     fn hunks_keep_three_context_lines_and_a_heading() {

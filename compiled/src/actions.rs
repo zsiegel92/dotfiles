@@ -1,6 +1,6 @@
 use crate::{
     repo::{Change, Comparison, Repo, Source},
-    screens::{change_screen, explorer, BranchView, Item, Mode, Placement, Screen},
+    screens::{change_screen, explorer, BranchView, Item, Mode, Placement, ReloadSource, Screen},
 };
 use anyhow::{bail, Context, Result};
 use crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
@@ -22,7 +22,7 @@ fn snapshot(repo: &Repo, source: &Source, path: &Path) -> Result<PathBuf> {
     std::fs::write(&target, repo.blob(source, path)?.unwrap_or_default())?;
     Ok(target)
 }
-fn launch(program: &str, args: &[&OsStr]) -> Result<()> {
+pub(crate) fn launch(program: &str, args: &[&OsStr]) -> Result<()> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -84,6 +84,23 @@ pub fn handle(
     if ctrl && ch == 'c' {
         return Ok(Action::Pop);
     }
+    if let Some(command) = crate::shortcuts::keyboard(key) {
+        use crate::shortcuts::Command;
+        match command {
+            Command::Refresh => return Ok(Action::Refresh),
+            Command::Shortcuts => {
+                return Ok(if matches!(screen.mode, Mode::Help) {
+                    Action::Pop
+                } else {
+                    Action::Push(Box::new(screen.help()))
+                })
+            }
+            Command::HideLegend => screen.hide_legend = !screen.hide_legend,
+            Command::Shrink => screen.selector = screen.selector.saturating_sub(5).max(15),
+            Command::Grow => screen.selector = (screen.selector + 5).min(75),
+        }
+        return Ok(Action::Stay);
+    }
     if matches!(screen.mode, Mode::Pager { .. }) && (ch == 'q' || key.code == K::Esc) {
         return Ok(Action::Pop);
     }
@@ -114,14 +131,6 @@ pub fn handle(
         }
         return Ok(Action::Pop);
     }
-    if ctrl && ch == 'l' {
-        if matches!(screen.mode, Mode::Help) {
-            return Ok(Action::Pop);
-        }
-        let mut help = Screen::new(Mode::Help, "Shortcuts".into(), String::new(), false);
-        help.refresh(repo)?;
-        return Ok(Action::Push(Box::new(help)));
-    }
     if key.code == K::Up
         || key.code == K::Down
         || matches!(key.code, K::PageUp | K::PageDown)
@@ -150,7 +159,7 @@ pub fn handle(
             };
         } else {
             screen.cursor = if alt {
-                if up != matches!(screen.mode, Mode::Changes { .. }) {
+                if up {
                     0
                 } else {
                     screen.matches.len().saturating_sub(1)
@@ -212,14 +221,6 @@ pub fn handle(
                         }
                         *content_mode = !*content_mode;
                         screen.refilter(repo);
-                        return Ok(Action::Stay);
-                    }
-                    'j' => {
-                        screen.selector = screen.selector.saturating_sub(5).max(15);
-                        return Ok(Action::Stay);
-                    }
-                    'k' => {
-                        screen.selector = (screen.selector + 5).min(75);
                         return Ok(Action::Stay);
                     }
                     'o' | 'h' => {
@@ -340,21 +341,13 @@ pub fn handle(
                             return Ok(Action::Stay);
                         }
                         'w' => {
-                            launch(
-                                "glab",
-                                &[
-                                    OsStr::new("mr"),
-                                    OsStr::new("view"),
-                                    OsStr::new(&branch.name),
-                                    OsStr::new("--web"),
-                                ],
-                            )?;
+                            crate::pull_request::open(repo, &branch.name)?;
                             return Ok(Action::Stay);
                         }
                         _ => {}
                     }
                 }
-                if key.code == K::Enter || ctrl && ch == 'j' {
+                if key.code == K::Enter {
                     if *browse && !(ctrl || alt) {
                         let parent =
                             &branches[*branch.parents.first().context("no inferred parent")?];
@@ -370,12 +363,15 @@ pub fn handle(
                             String::new(),
                             true,
                         );
+                        next.reload_source = Some(ReloadSource::Comparison(format!(
+                            "{}..{}",
+                            parent.name, branch.name
+                        )));
                         next.refresh(Some(repo))?;
                         return Ok(Action::Push(Box::new(next)));
                     }
                     repo.git_write(&[OsStr::new("checkout"), OsStr::new(&branch.name)])?;
                     if alt || ctrl {
-                        *branches = repo.branches()?;
                         return Ok(Action::Refresh);
                     }
                     return Ok(Action::Pop);

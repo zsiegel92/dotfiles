@@ -45,6 +45,13 @@ pub fn diff_background(added: bool) -> Style {
         REMOVE_BACKGROUND
     })
 }
+pub fn inline_diff(added: bool) -> Style {
+    Style::default().bg(if added {
+        Color::Rgb(48, 77, 56)
+    } else {
+        Color::Rgb(91, 48, 57)
+    })
+}
 pub fn diff_marker(added: bool) -> Style {
     diff_background(added).fg(if added { ADDED } else { REMOVED })
 }

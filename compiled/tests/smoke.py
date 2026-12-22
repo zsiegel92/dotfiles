@@ -6,6 +6,8 @@
 """Exercise the compiled CLI in a real PTY with an isolated Git fixture."""
 
 import fcntl
+import json
+import shlex
 import os
 from pathlib import Path
 import pty
@@ -21,7 +23,7 @@ import pyte
 
 
 class Picker:
-    def __init__(self, binary, root, *args):
+    def __init__(self, binary, root, *args, env=None):
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
         self.process = subprocess.Popen(
@@ -30,7 +32,7 @@ class Picker:
             stdin=slave,
             stdout=slave,
             stderr=slave,
-            env={**os.environ, "TERM": "xterm-256color"},
+            env={**os.environ, "TERM": "xterm-256color", **(env or {})},
         )
         os.close(slave)
         self.screen = pyte.Screen(120, 40)
@@ -110,6 +112,12 @@ def exercise(binary, root):
     assert "git merge --no-edit feature-a" in run("restack-cmds", "--no-push")
     tree = run("gtree")
     assert tree == "* main\n└─ feature-a\n   └─ feature-b\n"
+    linked = root / ".git" / "linked"
+    git("worktree", "add", str(linked), "feature-b")
+    assert "× feature-b" in run("gtree")
+    linked_tree = subprocess.check_output([binary, "gtree"], cwd=linked).decode()
+    assert "× main" in linked_tree and "* feature-b" in linked_tree
+    git("worktree", "remove", str(linked))
     # Validate the clipboard integration without touching the real clipboard.
     mock_bin = root / "mock-bin"
     mock_bin.mkdir()
@@ -148,21 +156,28 @@ def exercise(binary, root):
     git("config", "--unset", "core.untrackedCache")
 
     with Picker(binary, root, "gscode") as picker:
-        picker.wait("preview · base.txt")
-        picker.send(b"\x1b[B")
+        # Largest changes first, then alphabetical ties.
         picker.wait("preview · multiline.py")
-        picker.send(b"\x1b\x1b[A")  # iTerm Option-Up: jump to last
-        picker.wait("preview · uv-script")
         picker.send(b"\x1b[B")
-        picker.wait("preview · uv-script")
-        picker.send(b"\x1b\x1b[B")  # iTerm Option-Down: jump to first
-        picker.wait("preview · base.txt")
+        picker.wait("preview · sample.py")
+        picker.send(b"\x1b\x1b[A")  # iTerm Option-Up: jump to first
+        picker.wait("preview · multiline.py")
+        picker.send(b"\x1b\x1b[B")  # iTerm Option-Down: jump to last
+        picker.wait("preview · scratch.txt")
         picker.send(b"\x1b[1;3A")  # xterm Option-Up
-        picker.wait("preview · uv-script")
+        picker.wait("preview · multiline.py")
         picker.send(b"\x1b[1;9B")  # Meta/Super Option-Down
-        picker.wait("preview · base.txt")
+        picker.wait("preview · scratch.txt")
+        (root / "refresh-test.txt").write_text("one\ntwo\nthree\nfour\nfive\n")
+        picker.send(b"\x05")  # Ctrl-E: refresh
+        picker.wait("refresh-test.txt")
+        picker.send(b"\x0c")  # Ctrl-L: help
+        picker.wait("Ctrl-E")
+        picker.send(b"\x0c")
+        picker.wait("files>")
         picker.send(b"\x03")
         picker.close()
+        (root / "refresh-test.txt").unlink()
 
     with Picker(binary, root, "gbscode", "feature-a") as picker:
         picker.wait("feature-a")
@@ -173,6 +188,74 @@ def exercise(binary, root):
         picker.send(b"\x03")
         picker.close()
     assert git("branch", "--show-current") == "main"
+
+    with Picker(binary, root, "gbscode", "--hide-legend", "--shortcuts") as picker:
+        picker.wait("Ctrl-E")
+        picker.send(b"\x0c")
+        picker.wait("branches>")
+        assert "ctrl-e: refresh" not in "\n".join(picker.screen.display)
+        picker.send(b"\x16")
+        picker.wait("ctrl-e: refresh")
+        picker.send(b"\x03")
+        picker.close()
+
+    with Picker(binary, root, "gbs", "feature-a") as picker:
+        picker.wait("feature-a")
+        git("branch", "refresh-branch")
+        picker.send(b"\x05")
+        picker.send(b"\x15")
+        picker.wait("refresh-branch")
+        picker.send(b"\x03")
+        picker.close()
+        git("branch", "-D", "refresh-branch")
+
+    # All hosting modes use the selected branch and honor a self-hosted base URL.
+    git("remote", "add", "origin", "git@example.test:project/repo.git")
+    provider_bin = root / ".git" / "provider-bin"
+    provider_bin.mkdir()
+    log = root / ".git" / "provider.log"
+    for name in ("gh", "glab", "open", "xdg-open"):
+        script = provider_bin / name
+        script.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$FZ_TEST_PROVIDER_LOG"\n')
+        script.chmod(0o755)
+    script = provider_bin / "curl"
+    response = {"values": [{
+        "fromRef": {"id": "refs/heads/feature-a"},
+        "links": {"self": [{"href": "https://stash.test/projects/PROJECT/repos/repo/pull-requests/42"}]},
+    }]}
+    script.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$@" > "$FZ_TEST_PROVIDER_LOG.api"\n'
+        + "printf '%s' " + shlex.quote(json.dumps(response)) + "\n"
+    )
+    script.chmod(0o755)
+    for provider, expected in (
+        ("github", ["pr", "view", "feature-a", "--web", "--repo", "github.test/project/repo"]),
+        ("gitlab", ["mr", "view", "feature-a", "--web", "--repo", "https://gitlab.test/project/repo"]),
+        ("stash", ["https://stash.test/projects/PROJECT/repos/repo/pull-requests/42"]),
+    ):
+        log.unlink(missing_ok=True)
+        env = {
+            "PATH": str(provider_bin) + os.pathsep + os.environ["PATH"],
+            "FZ_PR_PROVIDER": provider,
+            "FZ_TEST_PROVIDER_LOG": str(log),
+            "FZ_GITHUB_URL": "https://github.test",
+            "FZ_GITLAB_URL": "https://gitlab.test",
+            "FZ_STASH_URL": "https://stash.test",
+            "FZ_STASH_PROJECT": "PROJECT",
+            "FZ_STASH_REPO": "repo",
+            "FZ_STASH_TOKEN": "",
+        }
+        with Picker(binary, root, "gbscode", "feature-a", env=env) as picker:
+            picker.wait("feature-a")
+            picker.send(b"\x17")
+            deadline = time.monotonic() + 5
+            while not log.exists() and time.monotonic() < deadline:
+                if select.select([picker.master], [], [], 0.02)[0]:
+                    picker.stream.feed(os.read(picker.master, 65536))
+            assert log.exists(), (provider, "\n".join(picker.screen.display))
+            assert log.read_text().splitlines() == expected
+            picker.send(b"\x03")
+            picker.close()
 
     with Picker(binary, root, "gscode", "base") as picker:
         picker.wait("new content")
@@ -192,7 +275,7 @@ def exercise(binary, root):
         keyword = picker.screen.buffer[y][x]
         string = picker.screen.buffer[y][x + len('return "')]
         assert keyword.fg != string.fg
-        assert keyword.bg == string.bg != "default"
+        assert keyword.bg != string.bg and keyword.bg != "default"
         x, y = picker.position("(M) sample.py")
         assert picker.screen.buffer[y][x + 1].fg != picker.screen.buffer[y][x + 4].fg
         picker.send(b"\x15")  # Ctrl-U: clear the filename query
@@ -228,7 +311,7 @@ def exercise(binary, root):
         assert picker.position("side-by-side · sample.py")[0] > 20
         picker.send(b"\x10")  # Ctrl-P: syntax-highlighted current file
         picker.wait("file · sample.py")
-        picker.wait('return "new"')
+        picker.wait('    2      return "new"')
         x, y = picker.position('return "new"')
         assert picker.screen.buffer[y][x].fg != picker.screen.buffer[y][x + len('return "')].fg
         assert picker.screen.buffer[y][x].bg == "default"
@@ -273,6 +356,16 @@ def exercise(binary, root):
         picker.send(b"\r")
         picker.close()
     assert git("diff", "--cached", "--name-only") == "scratch.txt"
+
+    with Picker(binary, root, "fze") as picker:
+        picker.wait("shallow · name")
+        picker.send(b"\x13")
+        picker.wait("shallow · modified")
+        picker.wait("base.txt")
+        picker.send(b"\x13")
+        picker.wait("shallow · added")
+        picker.send(b"\x03")
+        picker.close()
 
     with Picker(binary, root, "fze", "--ref", "feature-b") as picker:
         picker.wait("b.txt")
