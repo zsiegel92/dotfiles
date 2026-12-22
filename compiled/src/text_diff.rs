@@ -82,6 +82,11 @@ impl<'a> TextDiff<'a> {
     }
 }
 
+// Keep inline emphasis for replacements that retain most of their content
+// and are easy to read as one or two discrete edits.
+const MIN_INLINE_SIMILARITY_PERCENT: usize = 65;
+const MAX_INLINE_HUNKS: usize = 2;
+
 /// Mark changed graphemes within an aligned replacement pair, retaining syntax colors.
 /// Bounded to ordinary source lines so generated/minified files remain cheap.
 pub fn highlight_inline(
@@ -102,10 +107,46 @@ pub fn highlight_inline(
     let mut input = InternedInput::default();
     input.update_before(before.graphemes(true));
     input.update_after(after.graphemes(true));
-    let diff = Diff::compute(Algorithm::Myers, &input);
+    let mut diff = Diff::compute(Algorithm::Myers, &input);
+    // The library can merge ambiguous edits into fewer contiguous hunks.
+    diff.postprocess_no_heuristic(&input);
+    let hunks: Vec<_> = diff.hunks().take(MAX_INLINE_HUNKS + 1).collect();
+    if hunks.is_empty() || hunks.len() > MAX_INLINE_HUNKS {
+        return;
+    }
+
+    // Whitespace shared by unrelated lines (especially indentation) should
+    // not inflate their similarity. Count matching non-whitespace graphemes
+    // against the longer side, so a large insertion also reduces similarity.
+    let meaningful =
+        |token: imara_diff::Token| !input.interner[token].chars().all(char::is_whitespace);
+    let before_count = input
+        .before
+        .iter()
+        .copied()
+        .filter(|&token| meaningful(token))
+        .count();
+    let after_count = input
+        .after
+        .iter()
+        .copied()
+        .filter(|&token| meaningful(token))
+        .count();
+    let common = input
+        .before
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(i, token)| meaningful(token) && !diff.is_removed(i as u32))
+        .count();
+    let total = before_count.max(after_count);
+    if total == 0 || common * 100 < total * MIN_INLINE_SIMILARITY_PERCENT {
+        return;
+    }
+
     let mut left = vec![false; input.before.len()];
     let mut right = vec![false; input.after.len()];
-    for hunk in diff.hunks() {
+    for hunk in hunks {
         left[hunk.before.start as usize..hunk.before.end as usize].fill(true);
         right[hunk.after.start as usize..hunk.after.end as usize].fill(true);
     }
@@ -154,6 +195,41 @@ mod tests {
         assert_eq!(new[1].content, "new");
         assert_eq!(new[1].style.fg, style.fg);
         assert_eq!(new[1].style.bg, crate::theme::inline_diff(true).bg);
+    }
+
+    #[test]
+    fn inline_skips_large_replacements_even_with_shared_indentation() {
+        let mut old = crate::highlight::plain("                        alpha");
+        let mut new = crate::highlight::plain("                        omega");
+        let original_old = old.clone();
+        let original_new = new.clone();
+        highlight_inline(&mut old, &mut new);
+        assert_eq!(old, original_old);
+        assert_eq!(new, original_new);
+    }
+
+    #[test]
+    fn inline_skips_fragmented_edits_even_in_similar_lines() {
+        let mut old = crate::highlight::plain("let first = 1; let second = 2; let third = 3;");
+        let mut new = crate::highlight::plain("let first = 4; let second = 5; let third = 6;");
+        let original_old = old.clone();
+        let original_new = new.clone();
+        highlight_inline(&mut old, &mut new);
+        assert_eq!(old, original_old);
+        assert_eq!(new, original_new);
+    }
+
+    #[test]
+    fn inline_retains_two_small_separate_edits() {
+        let mut old = crate::highlight::plain("let first = 1; let second = 2;");
+        let mut new = crate::highlight::plain("let first = 4; let second = 5;");
+        highlight_inline(&mut old, &mut new);
+        let marked = new
+            .iter()
+            .filter(|span| span.style.bg == crate::theme::inline_diff(true).bg)
+            .map(|span| span.content.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(marked, ["4", "5"]);
     }
 
     #[test]
