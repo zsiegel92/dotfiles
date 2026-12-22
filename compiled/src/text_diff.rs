@@ -82,6 +82,29 @@ impl<'a> TextDiff<'a> {
     }
 }
 
+/// Translate a one-based line number between versions of a file. Deleted
+/// lines map to the nearest surviving line at their former position.
+pub fn map_line(old: &[u8], new: &[u8], line: usize) -> Option<usize> {
+    let diff = TextDiff::new(old, new)?;
+    let index = line.saturating_sub(1);
+    let (mut old_end, mut new_end) = (0, 0);
+    let clamp = |index: usize| index.min(diff.new.len().saturating_sub(1)) + 1;
+    for hunk in diff.changes {
+        let start = hunk.before.start as usize;
+        let end = hunk.before.end as usize;
+        if index < start {
+            return Some(clamp(new_end + index.saturating_sub(old_end)));
+        }
+        if index < end {
+            let offset = (index - start).min(hunk.after.len().saturating_sub(1));
+            return Some(clamp(hunk.after.start as usize + offset));
+        }
+        old_end = end;
+        new_end = hunk.after.end as usize;
+    }
+    Some(clamp(new_end + index.saturating_sub(old_end)))
+}
+
 // Keep inline emphasis for replacements that retain most of their content
 // and are easy to read as one or two discrete edits.
 const MIN_INLINE_SIMILARITY_PERCENT: usize = 65;
@@ -182,6 +205,15 @@ pub fn highlight_inline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_mapping_accounts_for_insertions_and_deletions() {
+        let old = b"one\ntwo\nthree\nfour\n";
+        let new = b"one\ninserted\ntwo\nfour\n";
+        assert_eq!(map_line(old, new, 2), Some(3));
+        assert_eq!(map_line(old, new, 3), Some(4));
+        assert_eq!(map_line(old, new, 4), Some(4));
+    }
 
     #[test]
     fn inline_replacement_preserves_unmodified_syntax() {

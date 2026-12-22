@@ -411,6 +411,56 @@ def exercise(binary, root):
         picker.close()
     assert (root / "base.txt").read_text() == "base\nnew content\n"
 
+    # Scroll a real diff and verify all VS Code launches carry the visible
+    # line number in both layouts.
+    name = "long source.txt"
+    commit(name, "".join(f"old line {i}\n" for i in range(1, 151)))
+    (root / name).write_text("".join(f"new line {i}\n" for i in range(1, 151)))
+    editor_bin = root / ".git" / "editor-bin"
+    editor_bin.mkdir()
+    editor_log = root / ".git" / "editor.log"
+    mock_code = editor_bin / "code"
+    mock_code.write_text(
+        '#!/bin/sh\n'
+        'printf "%s\\n" "$@" > "$FZ_TEST_EDITOR_LOG"\n'
+    )
+    mock_code.chmod(0o755)
+    for side, key in (
+        (False, b"\r"),
+        (True, b"\x1b\r"),
+        (False, b"\x04"),
+        (True, b"\x04"),
+    ):
+        editor_log.unlink(missing_ok=True)
+        env = {
+            "PATH": str(editor_bin) + os.pathsep + os.environ["PATH"],
+            "FZ_TEST_EDITOR_LOG": str(editor_log),
+        }
+        args = ["gscode", "--layout=left", name]
+        if side:
+            args.insert(1, "-s")
+        with Picker(binary, root, *args, env=env) as picker:
+            picker.wait("old line 1")
+            picker.send(b"\x1b[6~")  # Page Down, 15 physical lines
+            deadline = time.monotonic() + 5
+            while "old line 13" not in picker.screen.display[1] and time.monotonic() < deadline:
+                if select.select([picker.master], [], [], 0.05)[0]:
+                    picker.stream.feed(os.read(picker.master, 65536))
+            assert "old line 13" in picker.screen.display[1], "\n".join(picker.screen.display)
+            picker.send(key)
+            deadline = time.monotonic() + 5
+            while not editor_log.exists() and time.monotonic() < deadline:
+                if select.select([picker.master], [], [], 0.05)[0]:
+                    picker.stream.feed(os.read(picker.master, 65536))
+            args = editor_log.read_text().splitlines()
+            if key != b"\x04":
+                assert args[0] == "--goto" and args[1].endswith(f"/{name}:13:1"), args
+            else:
+                assert args[:2] == ["--diff", "--goto"], args
+                assert all(arg.endswith(f"/{name}:13:1") for arg in args[2:]), args
+            picker.send(b"\x03")
+            picker.close()
+
 
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (

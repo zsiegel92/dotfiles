@@ -133,3 +133,14 @@ Ctrl-U clears the query. In gscode, Option-Up jumps to the first match and Optio
 Global shortcut metadata lives in `src/shortcuts.rs`. The shared styled wrapping renderer is `view::wrap_spans`, and the inline diff palette is defined in `theme::inline_diff`. The thresholds in `text_diff.rs` limit intra-line highlighting to pairs with at least 65% shared non-whitespace graphemes and at most two contiguous edit groups.
 
 Ctrl-W in gbs and gbscode opens the selected branch's pull request. Set `FZ_PR_PROVIDER` to `github`, `gitlab`, or `stash` (Bitbucket Server/Data Center). The default infers the provider from the origin host and otherwise uses GitLab. Install `gh` or `glab` for direct PR lookup on GitHub or GitLab. Stash uses the outgoing pull-request REST endpoint and optionally authenticates with `FZ_STASH_TOKEN`. Browser-based branch-filtered lists are available as a fallback. For self-hosted instances use `FZ_GITHUB_URL`, `FZ_GITLAB_URL`, or `FZ_STASH_URL` (the web server base URL including any context path). For Stash, `FZ_STASH_PROJECT` and `FZ_STASH_REPO` override the project key and repository slug inferred from origin.
+
+### Open VS Code at the preview location
+
+Enter and Alt-Enter pass the first visible source line to VS Code's
+`--goto` option. This also handles wrapped preview rows, side-by-side diffs,
+and file history. When a committed preview differs from the working tree,
+fz translates the line to the target version on a best-effort basis.
+
+Ctrl-D passes the corresponding source locations on both sides using
+`code --diff --goto`. VS Code may discard those selections when constructing
+the diff editor, so this is best-effort.

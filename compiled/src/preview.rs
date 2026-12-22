@@ -343,7 +343,103 @@ impl Worker {
     }
 }
 
-pub fn render(rows: &[Row], side: bool, width: usize) -> Vec<Line<'static>> {
+/// The source line numbers associated with a physical preview row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LineLocation {
+    pub left: Option<usize>,
+    pub right: Option<usize>,
+}
+
+/// The preview that was actually drawn, and its current source position.
+#[derive(Clone, Copy)]
+pub struct Anchor<'a> {
+    pub preview: &'a Preview,
+    pub location: LineLocation,
+}
+
+impl Anchor<'_> {
+    pub fn line_for(self, repo: Option<&Repo>, target: &Source) -> Option<usize> {
+        let (path, source, line) = match self.preview {
+            Preview::File { path, source, .. } => (path, source, self.location.right?),
+            Preview::Diff {
+                path, comparison, ..
+            } => {
+                if target == &comparison.left {
+                    if let Some(line) = self.location.left {
+                        return Some(line);
+                    }
+                }
+                if let Some(line) = self.location.right {
+                    (path, &comparison.right, line)
+                } else {
+                    (path, &comparison.left, self.location.left?)
+                }
+            }
+            _ => return None,
+        };
+        if source == target {
+            return Some(line);
+        }
+        // A committed preview can differ from the working-tree file that
+        // Enter opens, and the default diff editor uses HEAD vs the worktree.
+        let mapped = repo.and_then(|repo| {
+            let path = if path.is_absolute() {
+                path.strip_prefix(&repo.root).ok()?
+            } else {
+                path.as_path()
+            };
+            let comparison = Comparison {
+                left: source.clone(),
+                right: target.clone(),
+            };
+            let (old, new) = repo.diff_blobs(&comparison, path).ok()?;
+            crate::text_diff::map_line(&old, &new, line)
+        });
+        Some(mapped.unwrap_or(line))
+    }
+}
+
+pub struct RenderedPreview {
+    pub lines: Vec<Line<'static>>,
+    locations: Vec<LineLocation>,
+}
+
+impl RenderedPreview {
+    /// Anchor at the first source row at the top of the viewport. If that
+    /// row is a deletion/addition, find an adjacent line on the other side.
+    pub fn location_at(&self, scroll: usize) -> Option<LineLocation> {
+        let (index, mut location) = self
+            .locations
+            .iter()
+            .copied()
+            .enumerate()
+            .skip(scroll)
+            .find(|(_, location)| *location != LineLocation::default())
+            .or_else(|| {
+                self.locations
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .take(scroll)
+                    .rev()
+                    .find(|(_, location)| *location != LineLocation::default())
+            })?;
+        let nearby = || {
+            self.locations[index..]
+                .iter()
+                .chain(self.locations[..index].iter().rev())
+        };
+        if location.left.is_none() {
+            location.left = nearby().find_map(|location| location.left);
+        }
+        if location.right.is_none() {
+            location.right = nearby().find_map(|location| location.right);
+        }
+        Some(location)
+    }
+}
+
+pub fn render(rows: &[Row], side: bool, width: usize) -> RenderedPreview {
     let side = side
         && width >= 20
         && (rows.iter().any(|row| matches!(row, Row::Pair { .. }))
@@ -353,37 +449,54 @@ pub fn render(rows: &[Row], side: bool, width: usize) -> Vec<Line<'static>> {
     let mut i = 0;
     let numbers = number_width(rows);
     let half = (width.saturating_sub(3) / 2).max(1);
+    let both = |left, right| LineLocation { left, right };
     while i < rows.len() {
         match &rows[i] {
-            Row::Text(text) => lines.push(Line::styled(text.clone(), theme::muted())),
-            Row::Hunk { line, label } => lines.extend(hunk_header(*line, label, width.max(1))),
+            Row::Text(text) => lines.push((
+                Line::styled(text.clone(), theme::muted()),
+                LineLocation::default(),
+            )),
+            Row::Hunk { line, label } => lines.extend(
+                hunk_header(*line, label, width.max(1))
+                    .into_iter()
+                    .map(|line| (line, LineLocation::default())),
+            ),
             Row::ChangeSummary {
                 status,
                 path,
                 stats,
-            } => lines.push(Line::from(theme::change_spans(*status, path, *stats, true))),
+            } => lines.push((
+                Line::from(theme::change_spans(*status, path, *stats, true)),
+                LineLocation::default(),
+            )),
             Row::Source(number, code) => {
                 let mut spans = vec![Span::styled(format!("{number:>5}  "), theme::muted())];
                 spans.extend(code.clone());
-                lines.push(Line::from(spans));
+                lines.push((Line::from(spans), both(None, Some(*number))));
             }
             Row::Pair {
                 left_number,
                 left,
                 right_number,
                 right,
-            } if side => lines.extend(columns(
-                Some((*left_number, left, None)),
-                Some((*right_number, right, None)),
-                half,
-                numbers,
-            )),
-            Row::Pair {
-                right_number,
-                right,
-                ..
-            } => lines.push(numbered(*right_number, " ", right, None, numbers)),
-            Row::Added { .. } | Row::Removed { .. } if side => {
+            } => {
+                let location = both(Some(*left_number), Some(*right_number));
+                if side {
+                    lines.extend(
+                        columns(
+                            Some((*left_number, left, None)),
+                            Some((*right_number, right, None)),
+                            half,
+                            numbers,
+                        )
+                        .into_iter()
+                        .map(|line| (line, location)),
+                    );
+                } else {
+                    lines.push((numbered(*right_number, " ", right, None, numbers), location));
+                }
+            }
+            Row::Added { .. } | Row::Removed { .. } => {
                 let mut removed = Vec::new();
                 let mut added = Vec::new();
                 while i < rows.len() {
@@ -394,40 +507,54 @@ pub fn render(rows: &[Row], side: bool, width: usize) -> Vec<Line<'static>> {
                     }
                     i += 1;
                 }
-                for n in 0..removed.len().max(added.len()) {
-                    lines.extend(columns(
-                        removed
-                            .get(n)
-                            .map(|(number, code)| (*number, *code, Some(false))),
-                        added
-                            .get(n)
-                            .map(|(number, code)| (*number, *code, Some(true))),
-                        half,
-                        numbers,
-                    ));
+                if side {
+                    for n in 0..removed.len().max(added.len()) {
+                        let left = removed.get(n).copied();
+                        let right = added.get(n).copied();
+                        let location = both(
+                            left.map(|(number, _)| number),
+                            right.map(|(number, _)| number),
+                        );
+                        lines.extend(
+                            columns(
+                                left.map(|(number, code)| (number, code, Some(false))),
+                                right.map(|(number, code)| (number, code, Some(true))),
+                                half,
+                                numbers,
+                            )
+                            .into_iter()
+                            .map(|line| (line, location)),
+                        );
+                    }
+                } else {
+                    // Preserve unified diff order, while retaining the
+                    // corresponding replacement line on the other side.
+                    for (n, (number, code)) in removed.iter().enumerate() {
+                        let location = both(Some(*number), added.get(n).map(|(number, _)| *number));
+                        lines.push((numbered(*number, "-", code, Some(false), numbers), location));
+                    }
+                    for (n, (number, code)) in added.iter().enumerate() {
+                        let location =
+                            both(removed.get(n).map(|(number, _)| *number), Some(*number));
+                        lines.push((numbered(*number, "+", code, Some(true), numbers), location));
+                    }
                 }
                 continue;
-            }
-            Row::Added { number, code } => {
-                lines.push(numbered(*number, "+", code, Some(true), numbers))
-            }
-            Row::Removed { number, code } => {
-                lines.push(numbered(*number, "-", code, Some(false), numbers))
             }
         }
         i += 1;
     }
-    // Physical display rows make page scrolling and hunk jumps accurate,
-    // including long source lines. Fill diff backgrounds to the panel edge.
-    lines
+    // Each wrapped display row inherits its logical source line numbers.
+    let (lines, locations) = lines
         .into_iter()
-        .flat_map(|line| {
+        .flat_map(|(line, location)| {
             let base = line.style;
             wrap_spans(line.spans, width.max(1), base, 0, base.bg.is_some())
                 .into_iter()
-                .map(move |spans| Line::from(spans).style(base))
+                .map(move |spans| (Line::from(spans).style(base), location))
         })
-        .collect()
+        .unzip();
+    RenderedPreview { lines, locations }
 }
 
 fn number_width(rows: &[Row]) -> usize {
@@ -578,6 +705,48 @@ mod tests {
     }
 
     #[test]
+    fn preview_locations_follow_wrapping_and_replacement_pairs() {
+        let rows = vec![
+            Row::Hunk {
+                line: 51,
+                label: "context".into(),
+            },
+            Row::Removed {
+                number: 20,
+                code: highlight::plain(
+                    "a very long removed line with multiple words and extra text",
+                ),
+            },
+            Row::Added {
+                number: 51,
+                code: highlight::plain("a very long added line with multiple words and extra text"),
+            },
+            Row::Pair {
+                left_number: 21,
+                left: highlight::plain("next"),
+                right_number: 52,
+                right: highlight::plain("next"),
+            },
+        ];
+        for side in [false, true] {
+            let preview = render(&rows, side, 32);
+            let changed = LineLocation {
+                left: Some(20),
+                right: Some(51),
+            };
+            assert_eq!(preview.location_at(0), Some(changed));
+            assert_eq!(preview.location_at(4), Some(changed));
+            assert_eq!(
+                preview.location_at(preview.lines.len() - 1),
+                Some(LineLocation {
+                    left: Some(21),
+                    right: Some(52)
+                })
+            );
+        }
+    }
+
+    #[test]
     fn side_by_side_uses_delta_like_hunks_and_line_numbers() {
         let rows = vec![
             Row::Hunk {
@@ -599,7 +768,7 @@ mod tests {
                 code: highlight::plain("    return \"new\""),
             },
         ];
-        let rendered = text(&render(&rows, true, 88));
+        let rendered = text(&render(&rows, true, 88).lines);
         assert!(rendered.iter().any(|line| line.contains('┐')));
         assert!(rendered
             .iter()
@@ -635,7 +804,7 @@ mod tests {
                 right: highlight::plain("tail 02"),
             },
         ];
-        let rendered = text(&render(&rows, true, 100));
+        let rendered = text(&render(&rows, true, 100).lines);
         let last = rendered
             .iter()
             .find(|line| line.contains("tail 02"))
@@ -713,7 +882,7 @@ mod tests {
                 _ => "other".into(),
             })
             .collect::<Vec<_>>();
-        let rendered = text(&render(&rows, true, 100));
+        let rendered = text(&render(&rows, true, 100).lines);
         let last = rendered
             .iter()
             .find(|line| line.contains("tail 02"))

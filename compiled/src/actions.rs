@@ -1,4 +1,5 @@
 use crate::{
+    preview::{Anchor, LineLocation},
     repo::{Change, Comparison, Repo, Source},
     screens::{change_screen, explorer, BranchView, Item, Mode, Placement, ReloadSource, Screen},
 };
@@ -34,16 +35,23 @@ pub(crate) fn launch(program: &str, args: &[&OsStr]) -> Result<()> {
     });
     Ok(())
 }
-fn code(path: &Path) -> Result<()> {
-    launch("code", &[path.as_os_str()])
+fn code(path: &Path, line: Option<usize>) -> Result<()> {
+    crate::editor::open(path, line)
 }
-fn diff_editor(repo: &Repo, left: &Source, right: &Source, path: &Path) -> Result<()> {
+fn diff_editor(
+    repo: &Repo,
+    left: &Source,
+    right: &Source,
+    path: &Path,
+    anchor: Option<Anchor<'_>>,
+) -> Result<()> {
     let a = snapshot(repo, left, path)?;
     let b = snapshot(repo, right, path)?;
-    launch(
-        "code",
-        &[OsStr::new("--diff"), a.as_os_str(), b.as_os_str()],
-    )
+    let location = LineLocation {
+        left: anchor.and_then(|anchor| anchor.line_for(Some(repo), left)),
+        right: anchor.and_then(|anchor| anchor.line_for(Some(repo), right)),
+    };
+    crate::editor::open_diff(&a, &b, location)
 }
 pub fn copy(text: &OsStr) -> Result<()> {
     let mut child = Command::new("pbcopy").stdin(Stdio::piped()).spawn()?;
@@ -69,6 +77,7 @@ pub fn handle(
     key: KeyEvent,
     repo: Option<&Repo>,
     cwd: &Path,
+    anchor: Option<Anchor<'_>>,
 ) -> Result<Action> {
     let require = || repo.context("repository required");
     let ctrl = key.modifiers.contains(M::CONTROL);
@@ -257,7 +266,12 @@ pub fn handle(
                                 && repo.blob(editor_left, &path)?.is_none()
                                 && !repo.tracked(&path)?
                             {
-                                code(&repo.root.join(&path))?;
+                                code(
+                                    &repo.root.join(&path),
+                                    anchor.and_then(|anchor| {
+                                        anchor.line_for(Some(repo), &Source::Worktree)
+                                    }),
+                                )?;
                                 return Ok(Action::Stay);
                             }
                             diff_editor(
@@ -269,6 +283,7 @@ pub fn handle(
                                     &Source::Worktree
                                 },
                                 &path,
+                                anchor,
                             )?;
                             return Ok(Action::Stay);
                         }
@@ -295,7 +310,10 @@ pub fn handle(
                     }
                 }
                 if key.code == K::Enter {
-                    code(&repo.root.join(path))?;
+                    code(
+                        &repo.root.join(path),
+                        anchor.and_then(|anchor| anchor.line_for(Some(repo), &Source::Worktree)),
+                    )?;
                     return Ok(Action::Refresh);
                 }
             }
@@ -409,10 +427,16 @@ pub fn handle(
                         return Ok(Action::Refresh);
                     }
                     if *source == Source::Worktree {
-                        code(&path)?;
+                        code(
+                            &path,
+                            anchor.and_then(|anchor| anchor.line_for(repo, source)),
+                        )?;
                     } else {
                         let repo = require()?;
-                        code(&snapshot(repo, source, path.strip_prefix(&repo.root)?)?)?;
+                        code(
+                            &snapshot(repo, source, path.strip_prefix(&repo.root)?)?,
+                            anchor.and_then(|anchor| anchor.line_for(Some(repo), source)),
+                        )?;
                     }
                     return Ok(Action::Stay);
                 }
@@ -430,7 +454,7 @@ pub fn handle(
                         .parent(oid)?
                         .map(Source::Commit)
                         .unwrap_or(Source::Empty);
-                    diff_editor(repo, &left, &Source::Commit(oid), path)?;
+                    diff_editor(repo, &left, &Source::Commit(oid), path, anchor)?;
                     return Ok(Action::Stay);
                 }
                 if key.code == K::Enter {
@@ -453,7 +477,12 @@ pub fn handle(
                         if repo.blob(&Source::Commit(oid), path)?.is_none() {
                             bail!("file does not exist at this commit");
                         }
-                        code(&snapshot(repo, &Source::Commit(oid), path)?)?;
+                        code(
+                            &snapshot(repo, &Source::Commit(oid), path)?,
+                            anchor.and_then(|anchor| {
+                                anchor.line_for(Some(repo), &Source::Commit(oid))
+                            }),
+                        )?;
                     }
                     return Ok(if alt || ctrl {
                         Action::Stay

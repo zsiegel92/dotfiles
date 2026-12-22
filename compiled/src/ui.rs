@@ -173,7 +173,7 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
         terminal::disable_raw_mode()?;
         return Err(error.into());
     }
-    let result = (|| {
+    let result = (|| -> Result<()> {
         let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
         let mut stack = vec![first];
         if stack[0].start_help {
@@ -185,7 +185,7 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
         let worker = Worker::new(repo.map(Repo::worker_handle).transpose()?);
         let mut generation = 0;
         let mut active = None;
-        let mut rendered: Option<(usize, bool, Vec<ratatui::text::Line<'static>>)> = None;
+        let mut rendered: Option<(usize, bool, preview::RenderedPreview)> = None;
         let mut cache = lru::LruCache::new(NonZeroUsize::new(64).unwrap());
         let mut status = String::new();
         let mut redraw = true;
@@ -285,7 +285,9 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
                     view::draw(
                         frame,
                         screen,
-                        rendered.as_ref().map(|(_, _, lines)| lines.as_slice()),
+                        rendered
+                            .as_ref()
+                            .map(|(_, _, preview)| preview.lines.as_slice()),
                         loading,
                         spinner,
                         &status,
@@ -334,6 +336,7 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
                     if let Some((_, _, lines)) = &rendered {
                         let screen = stack.last_mut().unwrap();
                         let hunks = lines
+                            .lines
                             .iter()
                             .enumerate()
                             .filter(|(_, line)| {
@@ -353,7 +356,20 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
                     continue;
                 }
             }
-            match handle(stack.last_mut().unwrap(), key, repo, cwd) {
+            let anchor = if key.code == KeyCode::Enter
+                || (key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL))
+            {
+                active
+                    .as_ref()
+                    .zip(rendered.as_ref())
+                    .and_then(|(preview, (_, _, rendered))| {
+                        let location = rendered.location_at(stack.last().unwrap().scroll)?;
+                        Some(preview::Anchor { preview, location })
+                    })
+            } else {
+                None
+            };
+            match handle(stack.last_mut().unwrap(), key, repo, cwd, anchor) {
                 Ok(Action::Stay) => {
                     if crate::shortcuts::keyboard(key).is_some() {
                         let current = stack.last().unwrap();
