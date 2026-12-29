@@ -1,10 +1,66 @@
 #!/usr/bin/env bash
-# Fuzzy-select a git worktree and detach its HEAD.
-echo 'git worktree list --porcelain'
-worktree=$(git worktree list --porcelain | awk '/^worktree /{print $2}' | \
-    fzf --preview 'dir={}; git worktree list --porcelain | grep -A2 "^worktree $dir$"')
-if [ -z "$worktree" ]; then
-    echo "No worktree selected"
-    exit 1
+# Fuzzy-select git worktrees and detach their HEADs.
+# Tab toggles a worktree, Ctrl-A selects every attached worktree, Enter detaches the selection.
+set -euo pipefail
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  cat <<'EOF'
+Usage: detach_worktree [query]
+  tab      toggle the highlighted worktree
+  ctrl-a   select every worktree that still has a branch checked out
+  enter    detach the selected worktrees
+  ctrl-c   cancel
+
+Rows are colored by state: attached worktrees keep a branch, detached worktrees do not.
+EOF
+  exit 0
 fi
-git -C "$worktree" checkout --detach
+
+rows=$(git worktree list --porcelain | awk '
+  /^worktree / { path=$2 }
+  /^branch / { branch=$2; sub(/^refs\/heads\//, "", branch); detached=0 }
+  /^detached$/ { detached=1; branch="HEAD" }
+  /^$/ || /^worktree / {
+    if (path != "" && seen != path) {
+      state = detached ? "detached" : "branch"
+      color = detached ? "\033[90m" : "\033[32m"
+      printf "%s\t%s%s %s  %s\033[0m\n", path, color, state, branch, path
+      seen = path
+      path=""; branch=""; detached=0
+    }
+  }
+  END {
+    if (path != "") {
+      state = detached ? "detached" : "branch"
+      color = detached ? "\033[90m" : "\033[32m"
+      printf "%s\t%s%s %s  %s\033[0m\n", path, color, state, branch, path
+    }
+  }
+')
+
+if [ -z "$rows" ]; then
+  echo "No worktrees found"
+  exit 0
+fi
+
+selected=$(printf '%s\n' "$rows" | fzf \
+  --ansi \
+  --multi \
+  --no-mouse \
+  --no-sort \
+  --delimiter=$'\t' \
+  --with-nth=2 \
+  --query="${*:-}" \
+  --header='tab: toggle, ctrl-a: select attached, enter: detach, ctrl-c: cancel' \
+  --preview='dir={1}; git worktree list --porcelain | grep -A3 "^worktree $dir$"' \
+  --bind='ctrl-a:select-all') || exit $?
+
+[ -n "$selected" ] || exit 0
+
+printf '%s\n' "$selected" | while IFS=$'\t' read -r path _; do
+  [ -n "$path" ] || continue
+  if git -C "$path" symbolic-ref -q HEAD >/dev/null; then
+    echo "git -C $path checkout --detach"
+    git -C "$path" checkout --detach
+  fi
+done

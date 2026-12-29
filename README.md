@@ -66,23 +66,25 @@ Run these common commands from a Git repository.
 | Command | Purpose |
 | --- | --- |
 | `gscode` | Browse changed files, preview diffs and open files in VS Code. |
-| `gscode -s` | Start with a side-by-side diff preview. |
+| `gscode -s` | Start with the picker stacked above the preview. Stacked diffs default to side-by-side. |
 | `gscode -b main` | Browse committed changes relative to main. |
 | `gbscode` | Browse the branch tree and drill into a branch's changes. |
 | `gbs -g` | Browse and check out local branches using a tree view. |
+| `gbs -s` / `gbscode -s` | Start with the picker stacked above the preview; Ctrl-S toggles. |
 | `gsadd` | Interactively stage or unstage changed files. |
+| `detach_worktree` | Select one or more worktrees and detach their HEADs. |
 | `gdn` | List paths changed in main..HEAD. |
 | `gtree` / `gtreec` | Print or copy the local Git branch tree. |
 | `restack-cmds --no-push` | Print descendant branches and commands to restack them. |
 | `fze` / `fze --ref main` | Explore the filesystem or a committed Git tree. |
-| `fzcommits path/to/file` | Browse a file's Git history and open snapshots or diffs. |
-| `fzpr` / `fzgl` | Browse GitHub pull requests or GitLab merge requests. |
+| `fzcommits path/to/file` | Browse a file's Git history and open snapshots or diffs. Ctrl-S toggles picker layout; Ctrl-R toggles diff style. |
+| `fzpr` / `fzgl` | Browse pull requests. `fzpr` routes through `FZ_PR_PROVIDER` (`github`, `gitlab`, or `stash`; default `stash`). |
 
 In the interactive pickers, the on-screen legend shows available shortcuts. In gscode, press Ctrl-L for the full shortcut guide.
 
 ## Compiled tools (experimental)
 
-The Rust implementation in [compiled/](compiled/) supports ten commands with a shared terminal UI, native Git reads, cached asynchronous previews and syntax-highlighted diffs.
+The Rust implementation in [compiled/](compiled/) supports the shared Git, filesystem, worktree, and pull-request pickers with a shared terminal UI, native Git reads, cached asynchronous previews and syntax-highlighted diffs.
 
 Build it with Rust 1.95 or newer and the platform linker. The Git and syntax-highlighting dependencies are pure Rust. Build it after sourcing `source_all`.
 
@@ -99,6 +101,8 @@ fz gbscode
 fz fze --ref main
 fz gtree
 fz gsadd
+fz detach_worktree
+fz fzpr
 ```
 
 ### Use the original command names for the compiled tools
@@ -110,7 +114,7 @@ source "$HOME/code/dotfiles/source_all"
 source "$HOME/code/dotfiles/source_compiled_dotfiles_overrides"
 ```
 
-With only the first line, `gscode`, `gbs`, `gbscode`, `fze`, `gdn`, `fzcommits`, `restack-cmds`, `gsadd`, `gtree`, and `gtreec` run the Unix-style tools. With both lines, those same names run the compiled binary. Commands that exist only in the Unix toolkit, such as `fzpr`, stay available either way.
+With only the first line, `gscode`, `gbs`, `gbscode`, `fze`, `gdn`, `fzcommits`, `restack-cmds`, `gsadd`, `gtree`, `gtreec`, `detach_worktree`, and `fzpr` run the Unix-style tools. With both lines, those same names run the compiled binary. Commands that exist only in the Unix toolkit stay available either way.
 
 The override script creates `compiled/target/bin` symlinks and puts that directory first on PATH. Comment out the override line and open a new shell to return to the Unix-style tools. Use `command -v gscode` to see which implementation the current shell will run.
 
@@ -127,6 +131,6 @@ uv run --script "$DOTFILES_DIR/profile_pickers" --repo /path/to/large-repo --sui
 
 The default suite covers `gscode`, `gscode -b <base>`, `gscode -s -c <base>..HEAD`, `gbs`, `gbs -g`, `gbscode`, `gdn`, `gtree`, and `restack-cmds --no-push`. `<base>` is `main` when that ref exists, otherwise `master`, `origin/HEAD`, or `HEAD`. Use `--list` to see every scenario, `--suite all` to include `gsadd` and `fze`, `--timeout` for slow repositories, and `--impl compiled` or `--impl legacy` to measure one side. Progress lines go to stderr; the comparison table goes to stdout. Successful commands that exit before opening a picker are reported as `empty` with elapsed time; readiness and settling times apply only to runs that opened a picker.
 
-The compiled tools' Git reads, fuzzy selection and preview rendering are in-process. Gitoxide provides Git access, and Syntactic provides TextMate highlighting. Git mutations use the Git executable, editor and clipboard actions use `code` and `pbcopy`, and GitLab MR actions use `glab`.
+The compiled tools' Git reads, fuzzy selection and preview rendering are in-process. Gitoxide provides Git access, and Syntactic provides TextMate highlighting. Git mutations use the Git executable, editor actions use `code`, clipboard writes stay in the Rust binary, and pull-request reads use the GitHub, GitLab, and Stash REST APIs.
 
 See the [compiled tool README](compiled/README.md) for the complete command list, keyboard shortcuts, architecture, and current compatibility details.

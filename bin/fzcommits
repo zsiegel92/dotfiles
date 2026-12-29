@@ -5,17 +5,61 @@ set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 usage() {
   cat <<'HELP'
-Usage: fzcommits <file> [--checkout] [-s|--side-by-side]
+Usage: fzcommits <file> [--checkout] [-s|--side-by-side] [--diff-style inline|side-by-side]
 
 Enter       Open the selected commit's file in VS Code
 Alt-Enter   Open the file and stay in the picker (Ctrl-Enter if supported)
 Ctrl-D      Open the commit's parent vs commit diff in VS Code
-Ctrl-S      Toggle unified and side-by-side previews
+Ctrl-S      Toggle whether the picker sits beside the preview or stacked above it
+Ctrl-R      Toggle inline and side-by-side diffs without changing picker layout
 Alt-Up/Down Scroll the preview
 
--s, --side-by-side  Start with a side-by-side preview (requires delta)
+-s, --side-by-side  Start with the picker stacked above the preview
+--diff-style        Start with inline or side-by-side diffs for the starting layout
 --checkout          Make Enter explicitly restore the selected file instead
 HELP
+}
+
+# stacked=1 puts the picker above the preview. Diffs default to side-by-side
+# when stacked and inline when beside; invert=1 flips that pairing.
+read_layout() {
+  stacked=0
+  invert=0
+  if [[ -n "${FZC_LAYOUT_STATE:-}" && -f "$FZC_LAYOUT_STATE" ]]; then
+    read -r stacked invert < "$FZC_LAYOUT_STATE"
+  fi
+}
+
+write_layout() {
+  printf '%s %s\n' "$stacked" "$invert" > "$FZC_LAYOUT_STATE"
+}
+
+diff_side_by_side() {
+  [[ "$stacked" -ne "$invert" ]]
+}
+
+preview_label() {
+  if diff_side_by_side; then
+    printf '%s' ' side-by-side '
+  else
+    printf '%s' ' unified '
+  fi
+}
+
+preview_mode() {
+  if diff_side_by_side; then
+    printf '%s' 'side-by-side'
+  else
+    printf '%s' 'unified'
+  fi
+}
+
+preview_window() {
+  if [[ "$stacked" == 1 ]]; then
+    printf '%s' 'up:40%:wrap'
+  else
+    printf '%s' 'right,60%,wrap,<100(down,50%,border-top,wrap)'
+  fi
 }
 
 commit_diff() {
@@ -68,26 +112,45 @@ open_commit() {
   code --diff "$left" "$right"
 }
 
+emit_preview_actions() {
+  local window
+  window=$(preview_window)
+  printf 'change-preview-window[%s]+change-preview-label[%s]+change-preview["$FZC_SELF" --preview %s {1}]' \
+    "$window" "$(preview_label)" "$(preview_mode)"
+}
+
 # fzf invokes these actions in a child shell, using the inherited file path.
 case "$1" in
   --preview) preview_commit "$2" "$3"; exit $? ;;
   --open) open_commit "$2" "$3"; exit $? ;;
   --toggle-preview)
-    if [[ "$FZF_PREVIEW_LABEL" == " side-by-side " ]]; then
-      printf '%s' 'change-preview-label[ unified ]+change-preview["$FZC_SELF" --preview unified {1}]'
-    elif command -v delta >/dev/null 2>&1; then
-      printf '%s' 'change-preview-label[ side-by-side ]+change-preview["$FZC_SELF" --preview side-by-side {1}]'
-    fi
+    read_layout
+    if [[ "$stacked" == 1 ]]; then stacked=0; else stacked=1; fi
+    write_layout
+    emit_preview_actions
+    exit 0 ;;
+  --toggle-diff-style)
+    read_layout
+    if [[ "$invert" == 1 ]]; then invert=0; else invert=1; fi
+    write_layout
+    printf 'change-preview-label[%s]+change-preview["$FZC_SELF" --preview %s {1}]' \
+      "$(preview_label)" "$(preview_mode)"
     exit 0 ;;
 esac
 
 FILE=""
 USE_CHECKOUT=0
 SIDE_BY_SIDE=0
+DIFF_STYLE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --checkout) USE_CHECKOUT=1 ;;
     -s|--side-by-side) SIDE_BY_SIDE=1 ;;
+    --diff-style)
+      shift
+      DIFF_STYLE="$1"
+      ;;
+    --diff-style=*) DIFF_STYLE="${1#--diff-style=}" ;;
     -h|--help) usage; exit 0 ;;
     --)
       shift
@@ -101,7 +164,28 @@ if [[ -z "$FILE" ]]; then
   usage
   exit 1
 fi
-if [[ "$SIDE_BY_SIDE" == 1 ]] && ! command -v delta >/dev/null 2>&1; then
+
+FZC_LAYOUT_STATE=$(mktemp "${TMPDIR:-/tmp}/fzcommits-layout.XXXXXX") || exit 1
+trap 'rm -f "$FZC_LAYOUT_STATE"' EXIT
+stacked=$SIDE_BY_SIDE
+invert=0
+if [[ -n "$DIFF_STYLE" ]]; then
+  case "$DIFF_STYLE" in
+    inline|unified) want_side_by_side=0 ;;
+    side-by-side|side) want_side_by_side=1 ;;
+    *)
+      echo "fzcommits: --diff-style requires inline or side-by-side" >&2
+      exit 1
+      ;;
+  esac
+  if [[ "$want_side_by_side" -ne "$stacked" ]]; then
+    invert=1
+  fi
+fi
+write_layout
+export FZC_LAYOUT_STATE
+
+if diff_side_by_side && ! command -v delta >/dev/null 2>&1; then
   echo "fzcommits: side-by-side mode requires delta (https://github.com/dandavison/delta)." >&2
   exit 1
 fi
@@ -118,8 +202,6 @@ fi
 export FZC_FILE="$FILE" FZC_SELF="$SCRIPT_DIR/$(basename "$0")"
 export GIT_LITERAL_PATHSPECS=1
 
-initial_label=unified
-[[ "$SIDE_BY_SIDE" == 1 ]] && initial_label=side-by-side
 open_stay_key=alt-enter
 if printf 'x\n' | fzf --filter x --bind 'ctrl-enter:execute-silent(true)' >/dev/null 2>&1; then
   open_stay_key=ctrl-enter
@@ -129,10 +211,12 @@ enter_label='open file'
 
 commit=$( "$SCRIPT_DIR/helpers/listCommitsThatAffectFile" "$FILE" |
   fzf --wrap --no-mouse --no-multi \
-    --preview "\"\$FZC_SELF\" --preview $initial_label {1}" \
-    --preview-label " $initial_label " \
-    --header "enter: $enter_label · $open_stay_key: open+stay · ctrl-d: code --diff · ctrl-s: toggle side-by-side" \
+    --preview "\"\$FZC_SELF\" --preview $(preview_mode) {1}" \
+    --preview-label "$(preview_label)" \
+    --preview-window "$(preview_window)" \
+    --header "enter: $enter_label · $open_stay_key: open+stay · ctrl-d: code --diff · ctrl-s: layout · ctrl-r: inline/two-panel diff" \
     --bind 'ctrl-s:transform("$FZC_SELF" --toggle-preview)' \
+    --bind 'ctrl-r:transform("$FZC_SELF" --toggle-diff-style)' \
     --bind "$open_stay_key:execute(\"\$FZC_SELF\" --open file {1})" \
     --bind 'ctrl-d:execute("$FZC_SELF" --open diff {1})' \
     --bind enter:accept,alt-up:preview-up,alt-down:preview-down

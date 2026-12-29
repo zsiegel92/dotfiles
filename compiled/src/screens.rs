@@ -2,7 +2,8 @@ use crate::repo::Oid;
 use crate::{
     fuzzy::Engine,
     preview::{clean, Preview},
-    repo::{branch_tree, Branch, Change, Comparison, Repo, Source},
+    pull_request::{CommentThread, PullRequest},
+    repo::{branch_tree, forest_tree, Branch, Change, Comparison, Repo, Source, Worktree},
 };
 use anyhow::{anyhow, Result};
 use std::{
@@ -14,8 +15,12 @@ use std::{
 pub enum Item {
     Change(Change),
     Branch(usize),
+    DirtyWorktree,
     File(PathBuf, bool),
     Commit(Oid),
+    Worktree(usize),
+    PullRequest(usize),
+    CommentFile(usize),
     Help,
 }
 #[derive(Clone)]
@@ -67,6 +72,18 @@ pub enum Mode {
         original: HashSet<PathBuf>,
         selected: HashSet<PathBuf>,
     },
+    Detach {
+        worktrees: Vec<Worktree>,
+        selected: HashSet<PathBuf>,
+    },
+    PullRequests {
+        requests: Vec<PullRequest>,
+        view: BranchView,
+    },
+    Comments {
+        request: PullRequest,
+        threads: Vec<CommentThread>,
+    },
     Help,
     Pager {
         changeset: bool,
@@ -97,7 +114,8 @@ pub struct Screen {
     pub matches: Vec<usize>,
     pub cursor: usize,
     pub scroll: usize,
-    pub side: bool,
+    pub stacked: bool,
+    pub invert_diff: bool,
     pub selector: u16,
     pub hide_legend: bool,
     pub start_help: bool,
@@ -107,12 +125,13 @@ pub struct Screen {
 }
 
 impl Screen {
-    pub fn new(mode: Mode, title: String, query: String, side: bool) -> Self {
+    pub fn new(mode: Mode, title: String, query: String, stacked: bool) -> Self {
         Self {
             mode,
             title,
             query,
-            side,
+            stacked,
+            invert_diff: false,
             entries: vec![],
             matches: vec![],
             cursor: 0,
@@ -126,15 +145,97 @@ impl Screen {
         }
     }
 
+    pub fn terminal_width() -> u16 {
+        crossterm::terminal::size()
+            .map(|(width, _)| width)
+            .unwrap_or(120)
+    }
+
     pub fn placement(&self, width: u16) -> Placement {
         match self.placement {
-            Placement::Auto if matches!(self.mode, Mode::Changes { .. }) && self.side => {
+            Placement::Auto
+                if self.stacked
+                    && matches!(
+                        self.mode,
+                        Mode::Changes { .. }
+                            | Mode::History { .. }
+                            | Mode::Branches { .. }
+                            | Mode::PullRequests { .. }
+                            | Mode::Comments { .. }
+                    ) =>
+            {
                 Placement::Top
             }
             Placement::Auto if width < 90 => Placement::Top,
             Placement::Auto => Placement::Left,
             placement => placement,
         }
+    }
+
+    pub fn picker_stacked(&self, width: u16) -> bool {
+        matches!(self.placement(width), Placement::Top)
+    }
+
+    /// Side-by-side diffs default to the stacked picker layout. `invert_diff`
+    /// flips that pairing so an independent diff-style toggle survives Ctrl-S.
+    pub fn diff_side_by_side(&self, width: u16) -> bool {
+        if matches!(self.mode, Mode::Pager { .. }) {
+            return true;
+        }
+        self.picker_stacked(width) != self.invert_diff
+    }
+
+    pub fn shows_diff(&self) -> bool {
+        matches!(
+            self.mode,
+            Mode::Changes {
+                file_preview: false,
+                ..
+            } | Mode::History { .. }
+                | Mode::Comments { .. }
+        )
+    }
+
+    pub fn layout_modified(&self) -> bool {
+        self.stacked || self.invert_diff || self.placement != Placement::Auto
+    }
+
+    pub fn restore_default_layout(&mut self) {
+        self.stacked = false;
+        self.invert_diff = false;
+        self.placement = Placement::Auto;
+    }
+
+    pub fn copy_layout_from(&mut self, other: &Screen) {
+        self.stacked = other.stacked;
+        self.invert_diff = other.invert_diff;
+        self.placement = other.placement;
+    }
+
+    pub fn toggle_picker_layout(&mut self) {
+        self.toggle_picker_layout_at(Self::terminal_width());
+    }
+
+    pub fn toggle_picker_layout_at(&mut self, width: u16) {
+        if self.picker_stacked(width) {
+            self.stacked = false;
+            self.placement = if width < 90 {
+                Placement::Left
+            } else {
+                Placement::Auto
+            };
+        } else {
+            self.stacked = true;
+            self.placement = Placement::Auto;
+        }
+    }
+
+    pub fn toggle_diff_style(&mut self) {
+        self.invert_diff = !self.invert_diff;
+    }
+
+    pub fn apply_diff_style(&mut self, side_by_side: bool, width: u16) {
+        self.invert_diff = side_by_side != self.picker_stacked(width);
     }
 
     pub fn current(&self) -> Option<&Entry> {
@@ -149,6 +250,15 @@ impl Screen {
             *branches = repo
                 .ok_or_else(|| anyhow!("repository required"))?
                 .branches()?;
+        }
+        if let Mode::Detach { worktrees, .. } = &mut self.mode {
+            *worktrees = repo
+                .ok_or_else(|| anyhow!("repository required"))?
+                .worktrees()?;
+        }
+        if let Mode::PullRequests { requests, .. } = &mut self.mode {
+            *requests =
+                crate::pull_request::list(repo.ok_or_else(|| anyhow!("repository required"))?)?;
         }
         if let Mode::Changes {
             comparison,
@@ -208,6 +318,13 @@ impl Screen {
                 _ => None,
             }));
         }
+        if let Mode::Detach {
+            selected,
+            worktrees,
+        } = &mut self.mode
+        {
+            selected.retain(|path| worktrees.iter().any(|worktree| worktree.path == *path));
+        }
 
         if let Some(selected) = selection {
             if let Some(index) = self
@@ -254,12 +371,6 @@ CLI: {}",
             }
         }
         if matches!(self.mode, Mode::Changes { .. }) {
-            add(
-                "Ctrl-R",
-                "layout",
-                "Switch the selector between top and left. Ctrl-S restores automatic placement."
-                    .into(),
-            );
             for line in include_str!("../../bin/helpers/gscode_shortcuts.tsv")
                 .lines()
                 .filter(|line| !line.starts_with('#'))
@@ -486,6 +597,29 @@ CLI: {}",
                         preview,
                     });
                 }
+                if let Some(repo) = repo {
+                    if repo
+                        .dirty()
+                        .map(|changes| !changes.is_empty())
+                        .unwrap_or(false)
+                    {
+                        let comparison = Comparison {
+                            left: Source::Index,
+                            right: Source::Worktree,
+                        };
+                        entries.insert(
+                            0,
+                            Entry {
+                                label: "dirty worktree".into(),
+                                search: "dirty worktree".into(),
+                                item: Item::DirtyWorktree,
+                                preview: Preview::Branch {
+                                    comparisons: vec![("Working tree".into(), comparison)],
+                                },
+                            },
+                        );
+                    }
+                }
             }
             Mode::Explorer {
                 current,
@@ -615,6 +749,73 @@ CLI: {}",
                     });
                 }
             }
+            Mode::Detach { worktrees, .. } => {
+                for (i, worktree) in worktrees.iter().enumerate() {
+                    let state = if worktree.detached {
+                        "detached"
+                    } else {
+                        "branch"
+                    };
+                    let name = worktree.branch.clone().unwrap_or_else(|| "HEAD".into());
+                    let marker = if worktree.current { "* " } else { "" };
+                    let label = format!("{marker}{state}  {name}  {}", worktree.path.display());
+                    entries.push(Entry {
+                        search: format!("{state} {name} {}", worktree.path.display()),
+                        label,
+                        item: Item::Worktree(i),
+                        preview: Preview::Text(format!(
+                            "{}\n{}\n{}",
+                            worktree.path.display(),
+                            if worktree.detached {
+                                "already detached"
+                            } else {
+                                "branch checked out"
+                            },
+                            name
+                        )),
+                    });
+                }
+            }
+            Mode::PullRequests { requests, view } => {
+                let parent_of = |i: usize| {
+                    let target = &requests[i].target_branch;
+                    requests
+                        .iter()
+                        .position(|other| other.source_branch == *target)
+                };
+                let order = if matches!(view, BranchView::Tree | BranchView::Full) {
+                    forest_tree(requests.len(), parent_of, |i| requests[i].label(), None)
+                } else {
+                    (0..requests.len())
+                        .map(|i| (i, requests[i].label()))
+                        .collect()
+                };
+                for (i, label) in order {
+                    let request = &requests[i];
+                    entries.push(Entry {
+                        search: format!(
+                            "{} {} {} {}",
+                            request.number,
+                            request.title,
+                            request.source_branch,
+                            request.target_branch
+                        ),
+                        label,
+                        item: Item::PullRequest(i),
+                        preview: Preview::Text(request.summary()),
+                    });
+                }
+            }
+            Mode::Comments { threads, request } => {
+                for (i, thread) in threads.iter().enumerate() {
+                    entries.push(Entry {
+                        label: thread.label(),
+                        search: thread.search(),
+                        item: Item::CommentFile(i),
+                        preview: Preview::Text(thread.render(request)),
+                    });
+                }
+            }
             Mode::Pager { .. } => return Ok(()),
             Mode::Help => return Ok(()),
         }
@@ -695,11 +896,15 @@ CLI: {}",
 
     fn local_header(&self) -> &'static str {
         match self.mode {
-            Mode::Changes {..} => "enter: code · alt-enter: open+stay · ctrl-d: code --diff · ctrl-y: browse folder · ctrl-p: current file · ctrl-s: side-by-side · ctrl-t: filter · ctrl-w: search · ctrl-x: copy · ctrl-o/h: pager · ctrl-r: layout",
-            Mode::Branches {..} => "enter: select branch · alt/ctrl-enter: switch+stay · ctrl-g/f/h/y: views · ctrl-w: PR · ctrl-b: copy branch · ctrl-x: copy range",
+            Mode::Changes {..} => "enter: code · alt-enter: open+stay · ctrl-d: code --diff · ctrl-y: browse folder · ctrl-p: current file · ctrl-s: layout · ctrl-t: filter · ctrl-w: search · ctrl-x: copy · ctrl-o/h: pager · ctrl-r: inline/two-panel diff",
+            Mode::Branches { browse: true, .. } => "enter: changes · dirty worktree: local diff · alt/ctrl-enter: switch+stay · ctrl-g/f/h/y: views · ctrl-s: layout · ctrl-r: placement · ctrl-w: PR · ctrl-b: copy branch · ctrl-x: copy range",
+            Mode::Branches {..} => "enter: select branch · alt/ctrl-enter: switch+stay · ctrl-g/f/h/y: views · ctrl-s: layout · ctrl-r: placement · ctrl-w: PR · ctrl-b: copy branch · ctrl-x: copy range",
             Mode::Explorer {..} => "enter: open · esc: up · ctrl-x: copy · ctrl-t: recurse · ctrl-s: sort",
-            Mode::History {..} => "enter: open · alt-enter: open+stay · ctrl-d: code --diff · ctrl-s: side-by-side",
+            Mode::History {..} => "enter: open · alt-enter: open+stay · ctrl-d: code --diff · ctrl-s: layout · ctrl-r: inline/two-panel diff",
             Mode::Stage {..} => "tab: toggle · ctrl-a: select all · enter/alt-enter: apply · ctrl-c: cancel",
+            Mode::Detach {..} => "tab: toggle · ctrl-a: select all · enter: detach · ctrl-c: cancel",
+            Mode::PullRequests {..} => "enter: changes · ctrl-w: web · ctrl-o: checkout · ctrl-b: copy branch · ctrl-d: comments · ctrl-g: tree · ctrl-s: layout · ctrl-r: placement",
+            Mode::Comments {..} => "enter: file diff · ctrl-d: code --diff · ctrl-p: current file · ctrl-s: layout · ctrl-r: inline/two-panel diff",
             Mode::Help => "ctrl-l / esc: back",
             Mode::Pager { .. } => "j/k: scroll · space/b: page · n/N: hunk · g/G: ends · q: back",
         }
@@ -726,7 +931,7 @@ pub fn change_screen(
     committed_editor: bool,
     title: String,
     query: String,
-    side: bool,
+    stacked: bool,
 ) -> Screen {
     Screen::new(
         Mode::Changes {
@@ -741,7 +946,7 @@ pub fn change_screen(
         },
         title,
         query,
-        side,
+        stacked,
     )
 }
 
@@ -758,4 +963,60 @@ pub fn explorer(root: PathBuf, current: PathBuf, source: Source) -> Screen {
         String::new(),
         false,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn changes() -> Screen {
+        Screen::new(
+            Mode::Changes {
+                comparison: Comparison {
+                    left: Source::Index,
+                    right: Source::Worktree,
+                },
+                editor_left: Source::Empty,
+                committed_editor: false,
+                filter: 0,
+                content_mode: false,
+                content_query: String::new(),
+                filename_query: String::new(),
+                file_preview: false,
+            },
+            "Working tree".into(),
+            String::new(),
+            false,
+        )
+    }
+
+    #[test]
+    fn diff_style_follows_picker_layout_unless_inverted() {
+        let mut screen = changes();
+        assert!(!screen.picker_stacked(120));
+        assert!(!screen.diff_side_by_side(120));
+
+        screen.toggle_picker_layout_at(120);
+        assert!(screen.picker_stacked(120));
+        assert!(screen.diff_side_by_side(120));
+
+        screen.toggle_diff_style();
+        assert!(screen.picker_stacked(120));
+        assert!(!screen.diff_side_by_side(120));
+
+        screen.toggle_picker_layout_at(120);
+        assert!(!screen.picker_stacked(120));
+        assert!(screen.diff_side_by_side(120));
+
+        screen.toggle_picker_layout_at(120);
+        assert!(screen.picker_stacked(120));
+        assert!(!screen.diff_side_by_side(120));
+    }
+
+    #[test]
+    fn narrow_auto_stack_defaults_to_side_by_side_diffs() {
+        let screen = changes();
+        assert!(screen.picker_stacked(80));
+        assert!(screen.diff_side_by_side(80));
+    }
 }

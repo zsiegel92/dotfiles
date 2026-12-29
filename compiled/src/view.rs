@@ -84,11 +84,24 @@ fn title(screen: &Screen) -> String {
             ["name", "modified", "added"][*sort],
             current.display()
         ),
-        Mode::Changes { filter, .. } => format!(
-            "{} · {}",
-            screen.title,
-            ["all changes", "added", "deleted", "modified"][*filter]
-        ),
+        Mode::Changes { filter, .. } => {
+            let (added, deleted) = screen
+                .entries
+                .iter()
+                .filter_map(|entry| match &entry.item {
+                    Item::Change(change) => change.stats,
+                    _ => None,
+                })
+                .fold((0, 0), |(a, d), (added, deleted)| (a + added, d + deleted));
+            format!(
+                "{} · {} · +{} -{} ({})",
+                screen.title,
+                ["all changes", "added", "deleted", "modified"][*filter],
+                added,
+                deleted,
+                added + deleted
+            )
+        }
         _ => screen.title.clone(),
     }
 }
@@ -98,9 +111,14 @@ fn prompt(screen: &Screen) -> &'static str {
         Mode::Changes {
             content_mode: true, ..
         } => "content> ",
-        Mode::Changes { .. } | Mode::Explorer { .. } | Mode::Stage { .. } => "files> ",
+        Mode::Changes { .. }
+        | Mode::Explorer { .. }
+        | Mode::Stage { .. }
+        | Mode::Comments { .. } => "files> ",
         Mode::Branches { .. } => "branches> ",
         Mode::History { .. } => "commits> ",
+        Mode::Detach { .. } => "worktrees> ",
+        Mode::PullRequests { .. } => "prs> ",
         Mode::Help => "shortcuts> ",
         Mode::Pager { .. } => "files> ",
     }
@@ -156,6 +174,11 @@ fn entry_line(entry: &Entry, mode: &Mode, indices: &[u32]) -> Line<'static> {
         Item::Branch(_) if entry.label.contains("* ") => {
             vec![Span::styled(entry.label.clone(), theme::accent())]
         }
+        Item::DirtyWorktree => vec![Span::styled(entry.label.clone(), theme::status('M'))],
+        Item::Worktree(_) if entry.search.starts_with("detached") => {
+            vec![Span::styled(entry.label.clone(), theme::muted())]
+        }
+        Item::Worktree(_) => vec![Span::styled(entry.label.clone(), theme::status('A'))],
         _ => vec![Span::raw(entry.label.clone())],
     };
     if let (Mode::Stage { selected, .. }, Item::Change(change)) = (mode, &entry.item) {
@@ -183,6 +206,27 @@ fn entry_line(entry: &Entry, mode: &Mode, indices: &[u32]) -> Line<'static> {
                     },
                 ),
             ],
+        );
+    }
+    if let (
+        Mode::Detach {
+            selected,
+            worktrees,
+        },
+        Item::Worktree(i),
+    ) = (mode, &entry.item)
+    {
+        let path = &worktrees[*i].path;
+        spans.splice(
+            0..0,
+            [Span::styled(
+                if selected.contains(path) {
+                    "● "
+                } else {
+                    "○ "
+                },
+                theme::accent(),
+            )],
         );
     }
     highlight_matches(Line::from(spans), &entry.search, indices)
@@ -348,7 +392,7 @@ pub fn draw(
     );
     let heading = if file_view {
         "file"
-    } else if screen.side {
+    } else if screen.shows_diff() && screen.diff_side_by_side(frame.area().width) {
         "side-by-side"
     } else {
         "preview"

@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Fuzzy-select a branch and check it out.
-# Usage: gbs [-g|--graph|--tree|-f|--full-dag|-h|--handmade-dag|-y|--git-graph] [-a|--all-ancestry] [query]
+# Usage: gbs [-s|--side-by-side] [-g|--graph|--tree|-f|--full-dag|-h|--handmade-dag|-y|--git-graph] [-a|--all-ancestry] [query]
 # In fzf, switch+stay checks out the highlighted branch without leaving the picker.
+# Ctrl-S toggles whether the picker sits beside the preview or stacked above it.
 branch=$(select_git_branch --switch-stay "$@")
+if [ "$branch" = "__dirty_worktree__" ]; then
+    echo "gbs: dirty worktree is not a branch" >&2
+    exit 1
+fi
 if [ -n "$branch" ]; then
     echo "git checkout $branch"
     git checkout "$branch"

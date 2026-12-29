@@ -7,10 +7,11 @@
 # override -g.
 #
 # Enter on a branch opens `gscode -s -c <parent>..<branch>`, where <parent> is the
-# branch's inferred parent (the same one gbs -g and `gparent` use). It starts in
-# gscode's side-by-side preview; ctrl-s still toggles to the unified diff. Nothing
-# is checked out; it is the same as running that gscode command by hand. Ctrl-C or
-# Esc in gscode returns to the picker with the cursor still on that branch.
+# branch's inferred parent (the same one gbs -g and `gparent` use). It starts with
+# the picker stacked above the preview, so the diff defaults to side-by-side.
+# Ctrl-S toggles picker layout; Ctrl-R toggles diff style. Nothing is checked
+# out; it is the same as running that gscode command by hand. Ctrl-C or Esc in
+# gscode returns to the picker with the cursor still on that branch.
 # Ctrl-C or Esc in the picker exits.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
@@ -26,10 +27,15 @@ pause() {
 
 start_args=()
 while true; do
-  branch=$("$SCRIPT_DIR/select_git_branch" --switch-stay -g "${start_args[@]}" "$@") || exit
+  branch=$(SELECT_GIT_BRANCH_DIRTY=1 "$SCRIPT_DIR/select_git_branch" --switch-stay -g "${start_args[@]}" "$@") || exit
   [ -n "$branch" ] || exit
   # Reopen the picker with the cursor on this branch when we come back.
   start_args=(--start-branch "$branch")
+
+  if [ "$branch" = "__dirty_worktree__" ]; then
+    "$SCRIPT_DIR/gscode"
+    continue
+  fi
 
   parent=$("$SCRIPT_DIR/gparent" "$branch") || parent=
   if [ -z "$parent" ]; then

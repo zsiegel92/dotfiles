@@ -39,7 +39,10 @@ impl Preview {
             Self::Diff {
                 comparison, staged, ..
             } => staged.is_none() && immutable(&comparison.left) && immutable(&comparison.right),
-            Self::Branch { .. } | Self::Text(_) => true,
+            Self::Branch { comparisons } => comparisons
+                .iter()
+                .all(|(_, comparison)| immutable(&comparison.left) && immutable(&comparison.right)),
+            Self::Text(_) => true,
         }
     }
 }

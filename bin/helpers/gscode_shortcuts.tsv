@@ -4,7 +4,8 @@ Files and views	@open_stay@	1	open+stay	Open in VS Code without leaving the pick
 Files and views	Ctrl-D	1	code --diff (@diff_sides@)	Open the selected file in VS Code's diff editor. Default: HEAD vs working tree; branch/graph: selected ref vs working tree; compare: the two committed sides.	-b/--branch REF; -g/--graph/--tree; -c/--compare A..B or A...B
 Files and views	Ctrl-Y	1	browse folder	Open fze in the selected file’s folder on the right side of an explicit comparison, or in the working tree.	-
 Files and views	Ctrl-P	1	current file	Toggle the preview between the unified diff and current working-tree contents, with content-search matches highlighted.	-
-Files and views	Ctrl-S	1	toggle side-by-side	Toggle unified and side-by-side hunk previews. Esc also returns from side-by-side to unified.	-s/--side-by-side starts with the side-by-side preview
+Files and views	Ctrl-S	1	layout	Toggle whether the picker sits beside the preview or stacked above it. Beside defaults to an inline diff; stacked defaults to a side-by-side diff.	-s/--side-by-side starts with the picker stacked above the preview
+Files and views	Ctrl-R	1	inline/two-panel diff	Toggle inline and side-by-side diffs without changing picker layout. After this, Ctrl-S keeps the opposite pairing from the default.	--diff-style inline|side-by-side
 Files and views	Ctrl-O	1	hunk pager	Open the selected file in the interactive side-by-side terminal pager. Press q to return.	-
 Files and views	Ctrl-H	1	Hunk changeset (Ctrl-C returns)	Open the current changeset in Hunk with its sidebar open. Press Ctrl-C to return.	-
 Search and filters	Ctrl-T	1	all → a → d → m	Cycle file-status filters: all changes, additions (including untracked files), deletions, modifications, then all. The prompt shows the active filter.	-
@@ -18,7 +19,7 @@ Navigation	PgUp / PgDn; Alt-U / Alt-D	0	page preview	Alternate shortcuts to scro
 Navigation	Ctrl-J / Ctrl-K	1	selector −/+	Decrease / increase the space allocated to the file selector.	-
 Navigation	Ctrl-X	1	copy path	Copy the selected file path to the clipboard.	-
 Help and exit	Ctrl-L	1	all shortcuts	Open this searchable shortcut and CLI-mode guide. Ctrl-L or Esc closes it and restores the picker, including selection, queries, filters, and preview.	-h/--help prints this guide in the shell
-Help and exit	Esc	0	back / exit	In help: return to the picker. In a side-by-side preview: return to unified. Otherwise: exit gscode.	-
+Help and exit	Esc	0	back / exit	In help: return to the picker. If layout or diff style is not the default: restore the default pairing. Otherwise: exit gscode.	-
 Help and exit	Ctrl-C	0	exit	Exit the picker directly. In help or Hunk: close that view and return to the picker.	-
 Side-by-side pager	Up / Down; j / k	0	scroll	Scroll the terminal pager by one line.	-
 Side-by-side pager	Space / b	0	page	Page forward / backward.	-

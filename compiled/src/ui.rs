@@ -268,16 +268,12 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
                     [(started.elapsed().as_millis() / 100 % 10) as usize];
                 terminal.draw(|frame| {
                     let width = view::preview_width(frame.area(), screen, !status.is_empty());
+                    let side = screen.diff_side_by_side(frame.area().width);
                     if let Some(rows) = rows.filter(|_| pending_reload.is_none()) {
-                        if !rendered
-                            .as_ref()
-                            .is_some_and(|(w, side, _)| *w == width && *side == screen.side)
-                        {
-                            rendered = Some((
-                                width,
-                                screen.side,
-                                preview::render(rows, screen.side, width),
-                            ));
+                        if !rendered.as_ref().is_some_and(|(w, rendered_side, _)| {
+                            *w == width && *rendered_side == side
+                        }) {
+                            rendered = Some((width, side, preview::render(rows, side, width)));
                         }
                     } else {
                         rendered = None;
