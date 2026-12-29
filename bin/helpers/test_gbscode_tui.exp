@@ -233,7 +233,7 @@ proc check_gbscode_flow {gbscode repo} {
 
     send "\x13"
     assert_contains "Ctrl-S toggles back to the unified diff" [settle] "unified diff"
-    puts "PASS: Ctrl-S still toggles to the unified diff"
+    puts "PASS: Ctrl-S still toggles picker layout and the default inline diff"
 
     leave_gscode "first open"
     assert_equal "Ctrl-C must not check anything out" [current_branch $repo] main
@@ -340,9 +340,17 @@ foreach script [list $gbscode $select_git_branch] {
 
 build_fixture $fixture_dir
 
-check_gbscode_flow $gbscode $fixture_dir
-check_no_parent $gbscode $fixture_dir
-check_start_branch $select_git_branch $fixture_dir
+set groups $argv
+if {$groups eq {}} { set groups {flow start-branch} }
+foreach group $groups {
+    switch -exact -- $group {
+        flow {
+            check_gbscode_flow $gbscode $fixture_dir
+            check_no_parent $gbscode $fixture_dir
+        }
+        start-branch { check_start_branch $select_git_branch $fixture_dir }
+        default { fail "unknown test group: $group" }
+    }
+}
 
 cleanup
-puts "PASS: all gbscode TUI tests"

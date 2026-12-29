@@ -1,10 +1,62 @@
 #!/usr/bin/env bash
-# Fuzzy-select a git worktree and detach its HEAD.
-echo 'git worktree list --porcelain'
-worktree=$(git worktree list --porcelain | awk '/^worktree /{print $2}' | \
-    fzf --preview 'dir={}; git worktree list --porcelain | grep -A2 "^worktree $dir$"')
-if [ -z "$worktree" ]; then
-    echo "No worktree selected"
-    exit 1
+# Fuzzy-select git worktrees and detach their HEADs.
+# Tab toggles a worktree, Ctrl-A selects every attached worktree, Enter detaches the selection.
+set -euo pipefail
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  cat <<'EOF'
+Usage: detach_worktree [query]
+  tab      toggle the highlighted worktree
+  ctrl-a   select every worktree that still has a branch checked out
+  enter    detach the selected worktrees
+  ctrl-c   cancel
+
+Rows are colored by state: attached worktrees keep a branch, detached worktrees do not.
+EOF
+  exit 0
 fi
-git -C "$worktree" checkout --detach
+
+scratch_dir=$(mktemp -d "${TMPDIR:-/tmp}/detach-worktree.XXXXXX")
+trap 'rm -rf "$scratch_dir"' EXIT
+git worktree list --porcelain -z > "$scratch_dir/worktrees"
+paths=()
+branches=()
+path=
+branch=
+while IFS= read -r -d '' field; do
+  case "$field" in
+    "worktree "*) path=${field#worktree } ;;
+    "branch refs/heads/"*) branch=${field#branch refs/heads/} ;;
+    "bare") path= ;;
+    "")
+      if [ -n "$path" ]; then
+        index=${#paths[@]}
+        paths+=("$path")
+        branches+=("$branch")
+        if [ -n "$branch" ]; then
+          printf '%s\t\033[32mbranch %s  %q\033[0m\0' "$index" "$branch" "$path"
+        else
+          printf '%s\t\033[90mdetached  %q\033[0m\0' "$index" "$path"
+        fi
+      fi
+      path= branch=
+      ;;
+  esac
+done < "$scratch_dir/worktrees" > "$scratch_dir/rows"
+
+if [ ! -s "$scratch_dir/rows" ]; then
+  echo "No worktrees found"
+  exit 0
+fi
+
+fzf --read0 --print0 --ansi --multi --no-mouse --no-sort \
+  --delimiter=$'\t' --with-nth=2 --query="${*:-}" \
+  --header='tab: toggle, ctrl-a: select all matches, enter: detach, ctrl-c: cancel' \
+  --bind='ctrl-a:select-all' < "$scratch_dir/rows" > "$scratch_dir/selected"
+
+while IFS=$'\t' read -r -d '' index _; do
+  [ -n "${branches[index]}" ] || continue
+  path=${paths[index]}
+  printf 'git -C %q checkout --detach\n' "$path"
+  git -C "$path" checkout --detach
+done < "$scratch_dir/selected"

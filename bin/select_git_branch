@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fuzzy-select a git branch; prints the chosen branch name (no leading markers).
-# Usage: select_git_branch [-g|--graph|--tree|-f|--full-dag|-h|--handmade-dag|-y|--git-graph] [-a|--all-ancestry] [--start-branch <branch>] [query]
+# Usage: select_git_branch [-s|--side-by-side] [-g|--graph|--tree|-f|--full-dag|-h|--handmade-dag|-y|--git-graph] [-a|--all-ancestry] [--start-branch <branch>] [query]
 # --start-branch puts the cursor on <branch>'s row when the picker first opens. It is
 # ignored when a starting query filters the list, since the row's position would be off.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -33,6 +33,7 @@ initial_view_mode=list
 initial_preview_scope=main
 enable_switch_stay=0
 start_branch=
+start_stacked=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -68,6 +69,10 @@ while [ "$#" -gt 0 ]; do
       initial_preview_scope=all
       shift
       ;;
+    -s|--side-by-side)
+      start_stacked=1
+      shift
+      ;;
     --)
       shift
       break
@@ -80,6 +85,15 @@ done
 
 query="$*"
 SELECT_GIT_BRANCH_TREE_ROWS="$SCRIPT_DIR/python/select_git_branch_tree_rows.py"
+layout_state=$(mktemp "${TMPDIR:-/tmp}/gbs-layout.XXXXXX")
+trap 'rm -f "$layout_state"' EXIT
+printf '%s\n' "$start_stacked" > "$layout_state"
+
+dirty_worktree_row() {
+  if [ "${SELECT_GIT_BRANCH_DIRTY:-0}" = 1 ] && git status --porcelain 2>/dev/null | awk 'substr($0, 2, 1) != " " { dirty=1 } END { exit !dirty }'; then
+    printf '%s\t%s\t%s\t%s\n' "__dirty_worktree__" "dirty worktree" "WORKTREE" " "
+  fi
+}
 
 select_git_branch_rows() {
   git branch --format='%(HEAD)%09%(refname:short)%09%(objectname)' | awk -F '\t' '
@@ -197,7 +211,12 @@ select_git_branch_fzf() {
     fzf_args+=(--tac)
   fi
 
-  fzf_args+=(--preview-window=up:40%:wrap)
+  if [ "$(cat "$layout_state")" = 1 ]; then
+    fzf_args+=(--preview-window=down:60%:border-top:wrap)
+  else
+    fzf_args+=(--preview-window='right,60%,wrap,<100(down,50%,border-top,wrap)')
+  fi
+  fzf_args+=(--bind="ctrl-s:transform:if [ \"\$(cat '$layout_state')\" = 1 ]; then echo 0 > '$layout_state'; echo 'change-preview-window(right,60%,wrap,<100(down,50%,border-top,wrap))'; else echo 1 > '$layout_state'; echo 'change-preview-window(down,60%,border-top,wrap)'; fi")
 
   printf '%s\n' "$rows" | fzf "${fzf_args[@]}"
 }
@@ -215,6 +234,7 @@ select_git_branch_from_selected_row() {
 }
 
 rows_for_view_mode() {
+  dirty_worktree_row
   case "$1" in
     tree) printf '%s\n' "$branch_rows" | select_git_branch_tree_rows ;;
     full-dag) printf '%s\n' "$branch_rows" | select_git_branch_full_dag_rows ;;
@@ -265,31 +285,31 @@ while true; do
   fi
 
   if [ "$view_mode" = tree ]; then
-    active_rows="$tree_branch_rows"
+    active_rows=$(printf '%s\n%s\n' "$(dirty_worktree_row)" "$tree_branch_rows" | awk 'NF')
     header="enter: select branch, ${switch_stay_header}ctrl-w: open MR in GitLab, ctrl-b: copy branch, ctrl-x: copy parent..branch, ctrl-g: list view, ctrl-f: full DAG view, ctrl-h: handmade DAG view, ctrl-y: git graph view, preview: files vs parent"
   elif [ "$view_mode" = full-dag ]; then
     if [ -z "${full_dag_branch_rows+x}" ]; then
       full_dag_branch_rows=$(printf '%s\n' "$branch_rows" | select_git_branch_full_dag_rows) || exit
     fi
 
-    active_rows="$full_dag_branch_rows"
+    active_rows=$(printf '%s\n%s\n' "$(dirty_worktree_row)" "$full_dag_branch_rows" | awk 'NF')
     header="enter: select branch, ${switch_stay_header}ctrl-w: open MR in GitLab, ctrl-b: copy branch, ctrl-x: copy parent..branch, ctrl-g: tree view, ctrl-f: list view, ctrl-h: handmade DAG view, ctrl-y: git graph view, preview: files vs parent"
   elif [ "$view_mode" = handmade-dag ]; then
     if [ -z "${handmade_dag_branch_rows+x}" ]; then
       handmade_dag_branch_rows=$(printf '%s\n' "$branch_rows" | select_git_branch_handmade_dag_rows) || exit
     fi
 
-    active_rows="$handmade_dag_branch_rows"
+    active_rows=$(printf '%s\n%s\n' "$(dirty_worktree_row)" "$handmade_dag_branch_rows" | awk 'NF')
     header="enter: select branch, ${switch_stay_header}ctrl-w: open MR in GitLab, ctrl-b: copy branch, ctrl-x: copy parent..branch, ctrl-g: tree view, ctrl-f: full DAG view, ctrl-h: list view, ctrl-y: git graph view, alt-up/down: scroll preview"
   elif [ "$view_mode" = git-graph ]; then
     if [ -z "${git_graph_branch_rows+x}" ]; then
       git_graph_branch_rows=$(select_git_branch_git_graph_rows) || exit
     fi
 
-    active_rows="$git_graph_branch_rows"
+    active_rows=$(printf '%s\n%s\n' "$(dirty_worktree_row)" "$git_graph_branch_rows" | awk 'NF')
     header="enter: select branch row, ${switch_stay_header}ctrl-w: open MR in GitLab, ctrl-b: copy branch, ctrl-x: copy parent..branch, ctrl-g: tree view, ctrl-f: full DAG view, ctrl-h: handmade DAG view, ctrl-y: list view, alt-up/down: scroll preview"
   else
-    active_rows="$branch_rows"
+    active_rows=$(printf '%s\n%s\n' "$(dirty_worktree_row)" "$branch_rows" | awk 'NF')
     header="enter: select branch, ${switch_stay_header}ctrl-w: open MR in GitLab, ctrl-b: copy branch, ctrl-x: copy parent..branch, ctrl-g: tree view, ctrl-f: full DAG view, ctrl-h: handmade DAG view, ctrl-y: git graph view, alt-up/down: scroll preview"
   fi
 

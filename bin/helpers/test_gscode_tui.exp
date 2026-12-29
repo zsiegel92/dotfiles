@@ -6,6 +6,8 @@
 set timeout 8
 set helper_dir [file dirname [file normalize [info script]]]
 set gscode [file normalize [file join $helper_dir .. gscode]]
+# less refuses to draw a pager legend when TERM is missing or dumb.
+set env(TERM) xterm-256color
 
 proc fail {message} {
     puts stderr "FAIL: $message"
@@ -25,29 +27,64 @@ proc assert_contains {label actual expected} {
 }
 
 proc check_layout_actions {gscode} {
-    set unified_one [exec env {FZF_PREVIEW_LABEL=unified diff} FZF_LINES=40 FZF_COLUMNS=80 FZF_MATCH_COUNT=1 $gscode --fit-preview short 94]
-    assert_equal "one-match unified layout" $unified_one {change-preview-window[right,50%,border-left,wrap,<100(down,85%,border-top,wrap)]}
+    set beside_state [exec mktemp -t gscode-layout]
+    set stacked_state [exec mktemp -t gscode-layout]
+    exec sh -c {printf '0 0 0\n' > "$0"} $beside_state
+    exec sh -c {printf '1 0 0\n' > "$0"} $stacked_state
 
-    set unified_many [exec env {FZF_PREVIEW_LABEL=unified diff} FZF_LINES=40 FZF_COLUMNS=80 FZF_MATCH_COUNT=30 $gscode --fit-preview short 94]
-    assert_equal "many-match unified layout" $unified_many {change-preview-window[right,50%,border-left,wrap,<100(down,50%,border-top,wrap)]}
+    set unified_one [exec env GSCODE_LAYOUT_STATE=$beside_state {FZF_PREVIEW_LABEL=unified diff} FZF_LINES=40 FZF_COLUMNS=80 FZF_MATCH_COUNT=1 $gscode --fit-preview short 94]
+    assert_equal "one-match beside layout" $unified_one {change-preview-window[right,50%,border-left,wrap,<100(down,85%,border-top,wrap)]}
 
-    set side_by_side_one [exec env {FZF_PREVIEW_LABEL=side-by-side hunks} FZF_LINES=40 FZF_COLUMNS=80 FZF_MATCH_COUNT=1 FZF_PREVIEW_LINES=20 $gscode --fit-preview short 94]
-    assert_equal "one-match side-by-side layout" $side_by_side_one {change-preview-window[down,34,border-top,wrap,<100(down,34,border-top,wrap)]}
+    set unified_many [exec env GSCODE_LAYOUT_STATE=$beside_state {FZF_PREVIEW_LABEL=unified diff} FZF_LINES=40 FZF_COLUMNS=80 FZF_MATCH_COUNT=30 $gscode --fit-preview short 94]
+    assert_equal "many-match beside layout" $unified_many {change-preview-window[right,50%,border-left,wrap,<100(down,50%,border-top,wrap)]}
+
+    set side_by_side_one [exec env GSCODE_LAYOUT_STATE=$stacked_state {FZF_PREVIEW_LABEL=side-by-side hunks} FZF_LINES=40 FZF_COLUMNS=80 FZF_MATCH_COUNT=1 FZF_PREVIEW_LINES=20 $gscode --fit-preview short 94]
+    assert_equal "one-match stacked layout" $side_by_side_one {change-preview-window[down,34,border-top,wrap,<100(down,34,border-top,wrap)]}
+    file delete -force $beside_state $stacked_state
 
     puts "PASS: match-aware layout actions"
 }
 
+proc check_layout_diff_pairing {gscode} {
+    set layout_state [exec mktemp -t gscode-layout]
+    set header_state [exec mktemp -t gscode-header]
+    set count_state [exec mktemp -t gscode-count]
+    exec sh -c {printf '0 0 0\n' > "$0"} $layout_state
+    exec sh -c {printf 'picker header\n' > "$0"} $header_state
+    exec sh -c {printf '1\n' > "$0"} $count_state
+
+    set stacked [exec env GSCODE_LAYOUT_STATE=$layout_state GSCODE_HEADER_STATE=$header_state GSCODE_COUNT_STATE=$count_state $gscode --toggle-preview --content-query {} 2>@1]
+    assert_contains "Ctrl-S stacks the picker" $stacked {change-preview-window[down,}
+    assert_contains "stacked layout defaults to a side-by-side diff" $stacked {change-preview-label[side-by-side hunks]}
+    assert_equal "Ctrl-S writes stacked default pairing" [exec cat $layout_state] {1 0 0}
+
+    set inverted [exec env GSCODE_LAYOUT_STATE=$layout_state GSCODE_HEADER_STATE=$header_state GSCODE_COUNT_STATE=$count_state $gscode --toggle-diff-style --content-query {} 2>@1]
+    assert_contains "Ctrl-R keeps the stacked picker and inverts to an inline diff" $inverted {change-preview-label[unified diff]}
+    assert_equal "Ctrl-R writes the inverted stacked pairing" [exec cat $layout_state] {1 1 0}
+
+    set inverted_beside [exec env GSCODE_LAYOUT_STATE=$layout_state GSCODE_HEADER_STATE=$header_state GSCODE_COUNT_STATE=$count_state $gscode --toggle-preview --content-query {} 2>@1]
+    assert_contains "Ctrl-S after a diff-style toggle keeps the inverted side-by-side diff" $inverted_beside {change-preview-label[side-by-side hunks]}
+    assert_equal "Ctrl-S after inversion writes beside + inverted" [exec cat $layout_state] {0 1 0}
+
+    file delete -force $layout_state $header_state $count_state
+    puts "PASS: picker layout and diff style stay independently paired"
+}
+
 proc check_current_file_preview_actions {gscode} {
-    set current_file [exec env {FZF_PREVIEW_LABEL=unified diff} FZF_LINES=40 FZF_COLUMNS=80 FZF_MATCH_COUNT=1 $gscode --toggle-current-file {picker header} 1 --content-query needle]
+    set layout_state [exec mktemp -t gscode-layout]
+    exec sh -c {printf '0 0 0\n' > "$0"} $layout_state
+    set current_file [exec env GSCODE_LAYOUT_STATE=$layout_state {FZF_PREVIEW_LABEL=unified diff} FZF_LINES=40 FZF_COLUMNS=80 FZF_MATCH_COUNT=1 $gscode --toggle-current-file {picker header} 1 --content-query needle]
     assert_contains "Ctrl-P enables the current-file preview" $current_file {change-preview-label[current file]}
     assert_contains "Ctrl-P uses the persistent current-file preview command" $current_file {--preview-current-file --content-query needle {2}}
 
-    set unified_diff [exec env {FZF_PREVIEW_LABEL=current file} FZF_LINES=40 FZF_COLUMNS=80 FZF_MATCH_COUNT=1 $gscode --toggle-current-file {picker header} 1 --content-query needle]
+    set unified_diff [exec env GSCODE_LAYOUT_STATE=$layout_state {FZF_PREVIEW_LABEL=current file} FZF_LINES=40 FZF_COLUMNS=80 FZF_MATCH_COUNT=1 $gscode --toggle-current-file {picker header} 1 --content-query needle]
     assert_contains "Ctrl-P restores the unified diff preview" $unified_diff {change-preview-label[unified diff]}
     assert_contains "Ctrl-P restores the unified diff preview command" $unified_diff {--preview-file --content-query needle {2}}
 
-    set live_query [exec env {FZF_PREVIEW_LABEL=unified diff} FZF_LINES=40 FZF_COLUMNS=80 FZF_MATCH_COUNT=1 $gscode --toggle-current-file {picker header} 1 --live-content-query]
+    exec sh -c {printf '0 0 0\n' > "$0"} $layout_state
+    set live_query [exec env GSCODE_LAYOUT_STATE=$layout_state {FZF_PREVIEW_LABEL=unified diff} FZF_LINES=40 FZF_COLUMNS=80 FZF_MATCH_COUNT=1 $gscode --toggle-current-file {picker header} 1 --live-content-query]
     assert_contains "Ctrl-P keeps content-mode highlights live" $live_query {--preview-current-file --content-query {q} {2}}
+    file delete -force $layout_state
 
     puts "PASS: current-file preview actions"
 }
@@ -222,7 +259,7 @@ proc check_open_keys {gscode} {
             send "\023"
             expect {
                 -re {side-by-side hunks} {}
-                timeout { fail "Ctrl-S did not enable side-by-side preview" }
+                timeout { fail "Ctrl-S did not stack the picker and enable the default side-by-side preview" }
             }
         }
         if {$mode eq "side-by-side"} {
@@ -419,16 +456,41 @@ if {[string first {--no-sort} $picker_source] >= 0} {
     fail "gscode must let fzf rank filename matches by relevance"
 }
 
-check_shortcut_rendering $helper_dir $gscode
-check_layout_actions $gscode
-check_current_file_preview_actions $gscode
-check_query_toggle_action $gscode
-check_compare_option_validation $gscode
-check_preview_scroll_keys $gscode
-check_open_keys $gscode
-check_change_type_modes $gscode
-resize_smoke $gscode "unified mode" [list -b HEAD~1]
-resize_smoke $gscode "side-by-side mode" [list -s -b HEAD~1]
-resize_smoke $gscode "compare mode" [list -c HEAD~1..HEAD]
-resize_smoke $gscode "side-by-side compare mode" [list -s -c HEAD~1...HEAD]
-puts "PASS: all gscode TUI smoke tests"
+set groups $argv
+if {$groups eq {}} { set groups {layout editor filters resize} }
+foreach group $groups {
+    switch -exact -- $group {
+        layout {
+            check_shortcut_rendering $helper_dir $gscode
+            check_layout_actions $gscode
+            check_layout_diff_pairing $gscode
+            check_current_file_preview_actions $gscode
+            check_query_toggle_action $gscode
+            check_compare_option_validation $gscode
+            check_preview_scroll_keys $gscode
+        }
+        editor { check_open_keys $gscode }
+        filters { check_change_type_modes $gscode }
+        resize {
+            set previous [pwd]
+            set repo [exec mktemp -d -t gscode-resize-test]
+            set git [list git -C $repo -c user.name=gscode-test -c user.email=gscode-test@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null]
+            exec {*}$git init -q
+            foreach content {old new} {
+                set file [open [file join $repo changed.txt] w]
+                puts $file $content
+                close $file
+                exec {*}$git add changed.txt
+                exec {*}$git commit -q -m $content
+            }
+            cd $repo
+            resize_smoke $gscode "unified mode" [list -b HEAD~1]
+            resize_smoke $gscode "side-by-side mode" [list -s -b HEAD~1]
+            resize_smoke $gscode "compare mode" [list -c HEAD~1..HEAD]
+            resize_smoke $gscode "side-by-side compare mode" [list -s -c HEAD~1...HEAD]
+            cd $previous
+            file delete -force $repo
+        }
+        default { fail "unknown test group: $group" }
+    }
+}

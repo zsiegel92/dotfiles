@@ -1,19 +1,19 @@
 use crate::{
     preview::{Anchor, LineLocation},
     repo::{Change, Comparison, Repo, Source},
-    screens::{change_screen, explorer, BranchView, Item, Mode, Placement, ReloadSource, Screen},
+    screens::{change_screen, explorer, BranchView, Item, Mode, ReloadSource, Screen},
 };
 use anyhow::{bail, Context, Result};
 use crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
 use std::{
     ffi::OsStr,
-    io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 fn snapshot(repo: &Repo, source: &Source, path: &Path) -> Result<PathBuf> {
-    if *source == Source::Worktree {
-        return Ok(repo.root.join(path));
+    let live = repo.root.join(path);
+    if *source == Source::Worktree || (repo.is_checked_out(source) && live.exists()) {
+        return Ok(live);
     }
     let dir = tempfile::Builder::new()
         .prefix("fz-snapshot-")
@@ -22,6 +22,14 @@ fn snapshot(repo: &Repo, source: &Source, path: &Path) -> Result<PathBuf> {
     let target = dir.join(path.file_name().context("file name missing")?);
     std::fs::write(&target, repo.blob(source, path)?.unwrap_or_default())?;
     Ok(target)
+}
+
+fn live_source(repo: &Repo, source: &Source) -> Source {
+    if repo.is_checked_out(source) {
+        Source::Worktree
+    } else {
+        source.clone()
+    }
 }
 pub(crate) fn launch(program: &str, args: &[&OsStr]) -> Result<()> {
     let mut child = Command::new(program)
@@ -54,20 +62,47 @@ fn diff_editor(
     crate::editor::open_diff(&a, &b, location)
 }
 pub fn copy(text: &OsStr) -> Result<()> {
-    let mut child = Command::new("pbcopy").stdin(Stdio::piped()).spawn()?;
-    child
-        .stdin
-        .take()
-        .context("clipboard stdin")?
-        .write_all(text.as_encoded_bytes())?;
-    if !child.wait()?.success() {
-        bail!("clipboard command failed");
+    let text = text.to_string_lossy();
+    if let Ok(path) = std::env::var("FZ_TEST_CLIPBOARD") {
+        std::fs::write(path, text.as_bytes())?;
+        return Ok(());
     }
+    arboard::Clipboard::new()
+        .context("clipboard unavailable")?
+        .set_text(text.as_ref())
+        .context("clipboard write failed")?;
     Ok(())
+}
+
+fn copy_current(screen: &Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
+    let Some(entry) = screen.current() else {
+        return Ok(());
+    };
+    let path = match (&entry.item, &screen.mode) {
+        (Item::Branch(i), Mode::Branches { branches, .. }) => {
+            return copy(branches[*i].name.as_ref())
+        }
+        (Item::PullRequest(i), Mode::PullRequests { requests, .. }) => {
+            return copy(requests[*i].source_branch.as_ref())
+        }
+        (Item::Worktree(i), Mode::Detach { worktrees, .. }) => {
+            return copy(worktrees[*i].path.as_os_str())
+        }
+        (Item::CommentFile(i), Mode::Comments { threads, .. }) => {
+            return copy(threads[*i].path.as_ref())
+        }
+        (Item::Commit(oid), _) => return copy(oid.to_string().as_ref()),
+        (Item::Change(change), _) => repo.context("repository required")?.root.join(&change.path),
+        (Item::File(path, _), _) => path.clone(),
+        (Item::Help, _) => return copy(entry.label.as_ref()),
+        _ => return Ok(()),
+    };
+    copy(pathdiff::diff_paths(&path, cwd).unwrap_or(path).as_os_str())
 }
 
 pub enum Action {
     Stay,
+    SetLegend(bool),
     Pop,
     Push(Box<Screen>),
     Refresh,
@@ -88,8 +123,6 @@ pub fn handle(
         K::Char(c) => c,
         _ => '\0',
     };
-    let current_entry = screen.current().cloned();
-    let item = current_entry.as_ref().map(|e| e.item.clone());
     if ctrl && ch == 'c' {
         return Ok(Action::Pop);
     }
@@ -104,7 +137,17 @@ pub fn handle(
                     Action::Push(Box::new(screen.help()))
                 })
             }
-            Command::HideLegend => screen.hide_legend = !screen.hide_legend,
+            Command::CycleLegend => {
+                return Ok(if matches!(screen.mode, Mode::Help) {
+                    Action::SetLegend(false)
+                } else if screen.hide_legend {
+                    Action::SetLegend(true)
+                } else {
+                    Action::Push(Box::new(screen.help()))
+                })
+            }
+            Command::Layout => screen.toggle_picker_layout(),
+            Command::Copy => copy_current(screen, repo, cwd)?,
             Command::Shrink => screen.selector = screen.selector.saturating_sub(5).max(15),
             Command::Grow => screen.selector = (screen.selector + 5).min(75),
         }
@@ -126,16 +169,34 @@ pub fn handle(
         return Ok(Action::Stay);
     }
     if key.code == K::Esc {
-        if let Mode::Explorer { root, current, .. } = &mut screen.mode {
-            if current != root {
-                current.pop();
+        if let Mode::Explorer {
+            root,
+            current,
+            source,
+            ..
+        } = &mut screen.mode
+        {
+            let can_leave_root = matches!(source, Source::Worktree)
+                || repo.is_some_and(|repo| current != &repo.root);
+            if (current != root || can_leave_root) && current.pop() {
+                if !current.starts_with(&*root) {
+                    *root = current.clone();
+                }
                 screen.query.clear();
                 return Ok(Action::Refresh);
             }
         }
-        if screen.side && matches!(screen.mode, Mode::Changes { .. }) {
-            screen.side = false;
-            screen.placement = Placement::Auto;
+        if screen.layout_modified()
+            && matches!(
+                screen.mode,
+                Mode::Changes { .. }
+                    | Mode::History { .. }
+                    | Mode::Branches { .. }
+                    | Mode::PullRequests { .. }
+                    | Mode::Comments { .. }
+            )
+        {
+            screen.restore_default_layout();
             return Ok(Action::Stay);
         }
         return Ok(Action::Pop);
@@ -151,7 +212,12 @@ pub fn handle(
             || (alt
                 && matches!(
                     screen.mode,
-                    Mode::Branches { .. } | Mode::History { .. } | Mode::Stage { .. }
+                    Mode::Branches { .. }
+                        | Mode::History { .. }
+                        | Mode::Stage { .. }
+                        | Mode::Detach { .. }
+                        | Mode::PullRequests { .. }
+                        | Mode::Comments { .. }
                 ))
             || (alt && matches!(ch, 'u' | 'd'))
         {
@@ -182,6 +248,18 @@ pub fn handle(
         }
         return Ok(Action::Stay);
     }
+    if ctrl
+        && ch == 'r'
+        && matches!(
+            screen.mode,
+            Mode::Branches { .. } | Mode::PullRequests { .. }
+        )
+    {
+        screen.toggle_picker_layout();
+        return Ok(Action::Stay);
+    }
+    let current_entry = screen.current().cloned();
+    let item = current_entry.as_ref().map(|e| e.item.clone());
     match &mut screen.mode {
         Mode::Changes {
             comparison,
@@ -195,19 +273,8 @@ pub fn handle(
         } => {
             if ctrl {
                 match ch {
-                    's' => {
-                        screen.side = !screen.side;
-                        screen.placement = Placement::Auto;
-                        return Ok(Action::Stay);
-                    }
                     'r' => {
-                        let width = crossterm::terminal::size()
-                            .map(|(width, _)| width)
-                            .unwrap_or(120);
-                        screen.placement = match screen.placement(width) {
-                            Placement::Top => Placement::Left,
-                            _ => Placement::Top,
-                        };
+                        screen.toggle_diff_style();
                         return Ok(Action::Stay);
                     }
                     'p' => {
@@ -287,32 +354,35 @@ pub fn handle(
                             )?;
                             return Ok(Action::Stay);
                         }
-                        'x' => {
-                            copy(
-                                pathdiff::diff_paths(repo.root.join(&path), cwd)
-                                    .unwrap_or_else(|| path.clone())
-                                    .as_os_str(),
-                            )?;
-                            return Ok(Action::Stay);
-                        }
                         'y' => {
-                            let dir = repo.root.join(&path).parent().unwrap().to_owned();
+                            let file = repo.root.join(&path);
+                            let dir = file
+                                .parent()
+                                .context("file has no parent directory")?
+                                .to_owned();
                             let source = if *committed_editor {
-                                comparison.right.clone()
+                                live_source(repo, &comparison.right)
                             } else {
                                 Source::Worktree
                             };
                             let mut next = explorer(repo.root.clone(), dir, source);
                             next.refresh(Some(repo))?;
+                            next.focus_file(&file);
                             return Ok(Action::Push(Box::new(next)));
                         }
                         _ => {}
                     }
                 }
                 if key.code == K::Enter {
+                    let source = if *committed_editor {
+                        live_source(repo, &comparison.right)
+                    } else {
+                        Source::Worktree
+                    };
+                    let relative = path.clone();
                     code(
-                        &repo.root.join(path),
-                        anchor.and_then(|anchor| anchor.line_for(Some(repo), &Source::Worktree)),
+                        &snapshot(repo, &source, &relative)?,
+                        anchor.and_then(|anchor| anchor.line_for(Some(repo), &source)),
                     )?;
                     return Ok(Action::Refresh);
                 }
@@ -322,8 +392,10 @@ pub fn handle(
             branches,
             view,
             browse,
+            diff_style,
             ..
         } => {
+            let diff_style = *diff_style;
             if ctrl {
                 let target = match ch {
                     'g' => Some(BranchView::Tree),
@@ -341,16 +413,34 @@ pub fn handle(
                     return Ok(Action::Refresh);
                 }
             }
+            if matches!(item, Some(Item::DirtyWorktree)) && key.code == K::Enter && !(ctrl || alt) {
+                let repo = require()?;
+                let mut next = change_screen(
+                    Comparison {
+                        left: Source::Index,
+                        right: Source::Worktree,
+                    },
+                    repo.resolve("HEAD")
+                        .map(Source::Commit)
+                        .unwrap_or(Source::Empty),
+                    false,
+                    "Working tree".into(),
+                    String::new(),
+                    screen.stacked,
+                );
+                next.copy_layout_from(screen);
+                if let Some(side_by_side) = diff_style {
+                    next.apply_diff_style(side_by_side, Screen::terminal_width());
+                }
+                next.refresh(Some(repo))?;
+                return Ok(Action::Push(Box::new(next)));
+            }
             if let Some(Item::Branch(i)) = item {
                 let branch = &branches[i];
                 let repo = require()?;
                 if ctrl {
                     match ch {
                         'b' => {
-                            copy(OsStr::new(&branch.name))?;
-                            return Ok(Action::Stay);
-                        }
-                        'x' => {
                             let parent = branch.parents.first().context("no inferred parent")?;
                             copy(OsStr::new(&format!(
                                 "{}..{}",
@@ -381,10 +471,10 @@ pub fn handle(
                             String::new(),
                             true,
                         );
-                        next.reload_source = Some(ReloadSource::Comparison(format!(
-                            "{}..{}",
-                            parent.name, branch.name
-                        )));
+                        next.reload_source = Some(ReloadSource::Comparison(next.title.clone()));
+                        if let Some(side_by_side) = diff_style {
+                            next.apply_diff_style(side_by_side, Screen::terminal_width());
+                        }
                         next.refresh(Some(repo))?;
                         return Ok(Action::Push(Box::new(next)));
                     }
@@ -407,19 +497,11 @@ pub fn handle(
                 *recursive = !*recursive;
                 return Ok(Action::Refresh);
             }
-            if ctrl && ch == 's' {
+            if ctrl && ch == 'r' {
                 *sort = (*sort + 1) % 3;
                 return Ok(Action::Refresh);
             }
             if let Some(Item::File(path, directory)) = item {
-                if ctrl && ch == 'x' {
-                    copy(
-                        pathdiff::diff_paths(&path, cwd)
-                            .unwrap_or_else(|| path.clone())
-                            .as_os_str(),
-                    )?;
-                    return Ok(Action::Stay);
-                }
                 if key.code == K::Enter {
                     if directory {
                         *current = path;
@@ -433,9 +515,11 @@ pub fn handle(
                         )?;
                     } else {
                         let repo = require()?;
+                        let relative = path.strip_prefix(&repo.root).unwrap_or(&path);
+                        let open_source = live_source(repo, source);
                         code(
-                            &snapshot(repo, source, path.strip_prefix(&repo.root)?)?,
-                            anchor.and_then(|anchor| anchor.line_for(Some(repo), source)),
+                            &snapshot(repo, &open_source, relative)?,
+                            anchor.and_then(|anchor| anchor.line_for(Some(repo), &open_source)),
                         )?;
                     }
                     return Ok(Action::Stay);
@@ -443,8 +527,8 @@ pub fn handle(
             }
         }
         Mode::History { path, checkout } => {
-            if ctrl && ch == 's' {
-                screen.side = !screen.side;
+            if ctrl && ch == 'r' {
+                screen.toggle_diff_style();
                 return Ok(Action::Stay);
             }
             if let Some(Item::Commit(oid)) = item {
@@ -539,6 +623,149 @@ pub fn handle(
                     repo.git_write(&args)?;
                 }
                 return Ok(Action::Pop);
+            }
+        }
+        Mode::Detach {
+            worktrees,
+            selected,
+        } => {
+            if ctrl && ch == 'a' {
+                for worktree in worktrees.iter() {
+                    if !worktree.detached {
+                        selected.insert(worktree.path.clone());
+                    }
+                }
+                return Ok(Action::Stay);
+            }
+            if key.code == K::Tab {
+                if let Some(Item::Worktree(i)) = item {
+                    let path = worktrees[i].path.clone();
+                    if !selected.remove(&path) {
+                        selected.insert(path);
+                    }
+                    screen.cursor = (screen.cursor + 1).min(screen.matches.len().saturating_sub(1));
+                }
+                return Ok(Action::Stay);
+            }
+            if key.code == K::Enter {
+                let repo = require()?;
+                if selected.is_empty() {
+                    if let Some(Item::Worktree(i)) = item {
+                        selected.insert(worktrees[i].path.clone());
+                    }
+                }
+                let targets: Vec<_> = selected.iter().cloned().collect();
+                for path in targets {
+                    let already = worktrees
+                        .iter()
+                        .any(|worktree| worktree.path == path && worktree.detached);
+                    if already {
+                        continue;
+                    }
+                    repo.git_write_at(&path, &[OsStr::new("checkout"), OsStr::new("--detach")])?;
+                }
+                return Ok(Action::Pop);
+            }
+        }
+        Mode::PullRequests { requests, view } => {
+            if ctrl && ch == 'g' {
+                *view = if matches!(*view, BranchView::Tree) {
+                    BranchView::List
+                } else {
+                    BranchView::Tree
+                };
+                return Ok(Action::Refresh);
+            }
+            if let Some(Item::PullRequest(i)) = item {
+                let request = requests[i].clone();
+                let repo = require()?;
+                if ctrl {
+                    match ch {
+                        'w' => {
+                            crate::pull_request::open_url(&request.url)?;
+                            return Ok(Action::Stay);
+                        }
+                        'o' => {
+                            repo.git_write(&[
+                                OsStr::new("switch"),
+                                OsStr::new("--"),
+                                OsStr::new(&request.source_branch),
+                            ])?;
+                            return Ok(Action::Refresh);
+                        }
+                        'd' => {
+                            let threads = crate::pull_request::comments(repo, &request)?;
+                            let mut next = Screen::new(
+                                Mode::Comments {
+                                    request: request.clone(),
+                                    threads,
+                                },
+                                format!("#{} comments", request.number),
+                                String::new(),
+                                screen.stacked,
+                            );
+                            next.copy_layout_from(screen);
+                            next.refresh(Some(repo))?;
+                            return Ok(Action::Push(Box::new(next)));
+                        }
+                        _ => {}
+                    }
+                }
+                if key.code == K::Enter {
+                    let (comparison, title) = crate::pull_request::comparison(repo, &request)?;
+                    let mut next = change_screen(
+                        comparison.clone(),
+                        comparison.left.clone(),
+                        true,
+                        format!("{}...{}", request.target_branch, request.source_branch),
+                        String::new(),
+                        screen.stacked,
+                    );
+                    next.copy_layout_from(screen);
+                    next.reload_source = Some(ReloadSource::Comparison(title));
+                    next.refresh(Some(repo))?;
+                    return Ok(Action::Push(Box::new(next)));
+                }
+            }
+        }
+        Mode::Comments { request, threads } => {
+            if ctrl {
+                match ch {
+                    'r' => {
+                        screen.toggle_diff_style();
+                        return Ok(Action::Stay);
+                    }
+                    'p' => {
+                        screen.scroll = 0;
+                        return Ok(Action::Stay);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(Item::CommentFile(i)) = item {
+                let path = threads[i].path.clone();
+                if matches!(path.as_str(), "(pull request)" | "(merge request)") {
+                    return Ok(Action::Stay);
+                }
+                let repo = require()?;
+                if key.code == K::Enter || (ctrl && ch == 'd') {
+                    let (comparison, spec) = crate::pull_request::comparison(repo, request)?;
+                    let mut next = change_screen(
+                        comparison.clone(),
+                        comparison.left.clone(),
+                        true,
+                        format!("{}...{}", request.target_branch, request.source_branch),
+                        String::new(),
+                        screen.stacked,
+                    );
+                    next.copy_layout_from(screen);
+                    next.reload_source = Some(ReloadSource::Comparison(spec));
+                    next.refresh(Some(repo))?;
+                    next.cursor = next.matches.iter().position(|&index| {
+                        matches!(&next.entries[index].item, Item::Change(change) if change.path == Path::new(&path))
+                    }).with_context(|| format!("file not present in the local PR diff: {path}"))?;
+                    return Ok(Action::Push(Box::new(next)));
+                }
             }
         }
         Mode::Pager { .. } => {}

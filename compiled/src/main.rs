@@ -40,6 +40,9 @@ fn main() -> Result<()> {
         "gsadd",
         "gtree",
         "gtreec",
+        "detach_worktree",
+        "detach-worktree",
+        "fzpr",
     ];
     let command = if commands.contains(&name) {
         name.to_owned()
@@ -52,7 +55,7 @@ fn main() -> Result<()> {
     }
     let args: Vec<_> = args.collect();
     let discover_at = if command == "fze" {
-        // A positional root can be outside the shell's repository.
+        // A positional root or file can be outside the shell's repository.
         let mut position = None;
         let mut skip = false;
         for arg in &args {
@@ -63,7 +66,12 @@ fn main() -> Result<()> {
             if arg == "--ref" || arg == "--start" {
                 skip = true;
             } else if !arg.starts_with('-') {
-                position = Some(cwd.join(arg));
+                let path = cwd.join(arg);
+                position = Some(if path.is_file() {
+                    path.parent().map(Path::to_path_buf).unwrap_or(path)
+                } else {
+                    path
+                });
             }
         }
         position.unwrap_or_else(|| cwd.clone())

@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Run independent Unix-picker PTY tests concurrently.
+set -u
+helpers="$(cd "$(dirname "$0")" && pwd)"
+logs=$(mktemp -d "${TMPDIR:-/tmp}/git-tui-tests.XXXXXX")
+trap 'rm -rf "$logs"' EXIT
+
+pids=()
+names=()
+start() {
+  local suite=$1 group=$2
+  local name="$suite-$group"
+  "$helpers/test_${suite}_tui.exp" "$group" > "$logs/$name" 2>&1 &
+  pids+=("$!")
+  names+=("$name")
+}
+
+for group in layout editor filters resize; do
+  start gscode "$group"
+done
+for group in flow start-branch; do
+  start gbscode "$group"
+done
+
+status=0
+for index in "${!pids[@]}"; do
+  if ! wait "${pids[index]}"; then
+    status=1
+  fi
+  cat "$logs/${names[index]}"
+done
+exit "$status"

@@ -121,7 +121,15 @@ def preview(path, is_dir, repo, ref):
 
 
 def open_file(path, repo, ref, ref_label):
+    head = None
     if ref:
+        result = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        if result.returncode == 0:
+            head = os.fsdecode(result.stdout.strip())
+    if ref and ref != head:
         safe_ref = ref_label.replace("/", "_")
         target = Path("/tmp") / f"__fze_{safe_ref}__{path.name}"
         content = git(repo, "show", f"{ref}:{path.relative_to(repo)}")
@@ -143,12 +151,24 @@ def explore(args):
         # Keep a commit for history queries as well as tree operations.
         ref = os.fsdecode(git(repo, "rev-parse", "--verify", "--end-of-options", args.ref + "^{commit}").strip())
         tree = tree_entries(repo, ref)
+        if root != repo and root not in tree:
+            raise ValueError(f"root is not in {args.ref}: {root}")
+        if root in tree and not tree[root]:
+            start_file = root
+            root = root.parent
+        else:
+            start_file = None
         if root != repo and not tree.get(root):
             raise ValueError(f"root is not a directory in {args.ref}: {root}")
+    elif root.is_file():
+        start_file = root
+        root = root.parent
     elif not root.is_dir():
         raise ValueError(f"root is not a directory: {root}")
+    else:
+        start_file = None
 
-    current = Path(args.start).resolve() if args.start else root
+    current = Path(args.start).resolve() if args.start else (start_file.parent if start_file else root)
     if not current.is_relative_to(root):
         current = root
     while current != root and not (tree.get(current) if ref else current.is_dir()):
@@ -196,7 +216,7 @@ def explore(args):
         header = "Enter open · Esc up · Ctrl-X copy\nCtrl-T recurse · Ctrl-S sort"
         mode = "recursive" if recursive else "shallow"
         label = f"{display_path(current)} [{args.ref or 'working tree'} · {mode}]"
-        result = subprocess.run([
+        fzf_args = [
             "fzf", "--read0", "--print0", "--no-sort", "--layout=reverse", "--no-mouse",
             "--delimiter=\t", "--with-nth=3..",
             "--header", label + "\n" + header, "--prompt", sort_mode + "> ", "--query", query,
@@ -205,17 +225,26 @@ def explore(args):
             "--preview", preview_command, "--preview-window=right:60%:wrap",
             "--bind", f"ctrl-x:execute-silent({copy_command})",
             "--bind", "alt-up:first,alt-down:last,shift-up:preview-up,shift-down:preview-down,alt-shift-up:preview-page-up,alt-shift-down:preview-page-down",
-        ], input=rows, stdout=subprocess.PIPE)
+        ]
+        if start_file in paths:
+            fzf_args += ["--bind", f"start:pos({paths.index(start_file) + 1})"]
+        result = subprocess.run(fzf_args, input=rows, stdout=subprocess.PIPE)
         fields = result.stdout.split(b"\0")
         if result.returncode not in (0, 1) or len(fields) < 3:
             return
         query = os.fsdecode(fields[0])
         key = fields[1]
         if key == b"esc":
-            if current == root:
+            parent = current.parent
+            if parent == current:
                 return
-            current = current.parent
+            if ref and not parent.is_relative_to(repo):
+                return
+            current = parent
+            if not current.is_relative_to(root):
+                root = current
             query = ""
+            start_file = None
         elif key == b"ctrl-t":
             recursive = not recursive
         elif key == b"ctrl-s":
@@ -252,7 +281,7 @@ def main():
     )
     parser.add_argument("--ref", help="browse the tree of a Git ref")
     parser.add_argument("--start", help="start in this directory, or its nearest existing ancestor")
-    parser.add_argument("root", nargs="?", help="explorer root (defaults to the Git root or current directory)")
+    parser.add_argument("root", nargs="?", help="explorer root directory or file (defaults to the Git root or current directory)")
     try:
         explore(parser.parse_args())
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

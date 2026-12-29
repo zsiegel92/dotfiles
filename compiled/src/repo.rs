@@ -55,6 +55,14 @@ impl Branch {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct Worktree {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub current: bool,
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct FileDates {
     pub modified: i64,
@@ -671,10 +679,11 @@ impl Repo {
     }
 
     pub fn git_write(&self, args: &[&std::ffi::OsStr]) -> Result<()> {
-        let output = Command::new("git")
-            .current_dir(&self.root)
-            .args(args)
-            .output()?;
+        self.git_write_at(&self.root, args)
+    }
+
+    pub fn git_write_at(&self, dir: &Path, args: &[&std::ffi::OsStr]) -> Result<()> {
+        let output = Command::new("git").current_dir(dir).args(args).output()?;
         if !output.status.success() {
             return Err(anyhow!(
                 "{}",
@@ -683,6 +692,77 @@ impl Repo {
         }
         Ok(())
     }
+
+    pub fn head_commit(&self) -> Result<Oid> {
+        self.resolve("HEAD")
+    }
+
+    /// True when `source` is the commit currently checked out in this worktree.
+    pub fn is_checked_out(&self, source: &Source) -> bool {
+        match source {
+            Source::Worktree | Source::Index => true,
+            Source::Commit(oid) => self.head_commit().ok() == Some(*oid),
+            Source::Empty => false,
+        }
+    }
+
+    pub fn worktrees(&self) -> Result<Vec<Worktree>> {
+        let mut worktrees = Vec::new();
+        if let Ok(main) = self.git.main_repo() {
+            if let Some(worktree) = worktree_from_repo(&main, &self.root) {
+                worktrees.push(worktree);
+            }
+        }
+        for proxy in self.git.worktrees()? {
+            let fallback = proxy.base().ok();
+            match proxy.into_repo_with_possibly_inaccessible_worktree() {
+                Ok(repo) => {
+                    if let Some(worktree) = worktree_from_repo(&repo, &self.root) {
+                        worktrees.push(worktree);
+                    } else if let Some(path) = fallback {
+                        worktrees.push(inaccessible_worktree(path, &self.root));
+                    }
+                }
+                Err(_) => {
+                    if let Some(path) = fallback {
+                        worktrees.push(inaccessible_worktree(path, &self.root));
+                    }
+                }
+            }
+        }
+        Ok(worktrees)
+    }
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    left == right
+        || left
+            .canonicalize()
+            .is_ok_and(|path| right.canonicalize().is_ok_and(|other| path == other))
+}
+
+fn inaccessible_worktree(path: PathBuf, current_root: &Path) -> Worktree {
+    Worktree {
+        current: same_path(&path, current_root),
+        path,
+        branch: None,
+        detached: true,
+    }
+}
+
+fn worktree_from_repo(repo: &Repository, current_root: &Path) -> Option<Worktree> {
+    let path = repo.workdir()?.to_owned();
+    let branch = repo
+        .head_name()
+        .ok()
+        .flatten()
+        .map(|name| name.shorten().to_string());
+    Some(Worktree {
+        current: same_path(&path, current_root),
+        detached: branch.is_none(),
+        branch,
+        path,
+    })
 }
 
 fn path_from_bytes(path: &BStr) -> PathBuf {
@@ -690,48 +770,70 @@ fn path_from_bytes(path: &BStr) -> PathBuf {
     PathBuf::from(std::ffi::OsStr::from_bytes(path.as_ref()))
 }
 
-pub fn branch_tree(branches: &[Branch], root: Option<usize>) -> Vec<(usize, String)> {
-    let mut children = vec![Vec::new(); branches.len()];
+/// Render a forest from parent links. Shared by stacked branches and stacked PRs.
+pub fn forest_tree(
+    len: usize,
+    parent: impl Fn(usize) -> Option<usize>,
+    label: impl Fn(usize) -> String,
+    root: Option<usize>,
+) -> Vec<(usize, String)> {
+    let mut children = vec![Vec::new(); len];
     let mut roots = Vec::new();
-    for (i, branch) in branches.iter().enumerate() {
-        if let Some(parent) = branch.parents.first() {
-            children[*parent].push(i);
+    for i in 0..len {
+        if let Some(parent) = parent(i).filter(|&p| p < len && p != i) {
+            children[parent].push(i);
         } else {
             roots.push(i);
         }
     }
-    fn visit(
-        i: usize,
-        branches: &[Branch],
-        children: &[Vec<usize>],
-        prefix: &str,
-        connector: &str,
-        next_prefix: &str,
-        out: &mut Vec<(usize, String)>,
-    ) {
-        let branch = &branches[i];
-        out.push((
-            i,
-            format!("{prefix}{connector}{}{}", branch.marker(), branch.name),
-        ));
-        for (pos, child) in children[i].iter().enumerate() {
-            let last = pos + 1 == children[i].len();
-            visit(
-                *child,
-                branches,
-                children,
-                next_prefix,
-                if last { "└─ " } else { "├─ " },
-                &format!("{next_prefix}{}", if last { "   " } else { "│  " }),
-                out,
-            );
+    struct Walk<'a, L> {
+        children: &'a [Vec<usize>],
+        label: &'a L,
+        seen: HashSet<usize>,
+        out: Vec<(usize, String)>,
+    }
+    impl<L: Fn(usize) -> String> Walk<'_, L> {
+        fn visit(&mut self, i: usize, prefix: &str, connector: &str, next_prefix: &str) {
+            if !self.seen.insert(i) {
+                return;
+            }
+            self.out
+                .push((i, format!("{prefix}{connector}{}", (self.label)(i))));
+            for (pos, child) in self.children[i].iter().enumerate() {
+                let last = pos + 1 == self.children[i].len();
+                self.visit(
+                    *child,
+                    next_prefix,
+                    if last { "└─ " } else { "├─ " },
+                    &format!("{next_prefix}{}", if last { "   " } else { "│  " }),
+                );
+            }
         }
     }
-    let mut out = Vec::new();
+    let mut walk = Walk {
+        children: &children,
+        label: &label,
+        seen: HashSet::new(),
+        out: Vec::new(),
+    };
     for i in root.map(|i| vec![i]).unwrap_or(roots) {
-        visit(i, branches, &children, "", "", "", &mut out);
+        walk.visit(i, "", "", "");
     }
-    out
+    for i in 0..len {
+        if !walk.seen.contains(&i) {
+            walk.visit(i, "", "", "");
+        }
+    }
+    walk.out
+}
+
+pub fn branch_tree(branches: &[Branch], root: Option<usize>) -> Vec<(usize, String)> {
+    forest_tree(
+        branches.len(),
+        |i| branches[i].parents.first().copied(),
+        |i| format!("{}{}", branches[i].marker(), branches[i].name),
+        root,
+    )
 }
 
 #[cfg(test)]
@@ -828,5 +930,46 @@ mod tests {
             .unwrap();
         assert_eq!(staged.len(), 1);
         assert_eq!(staged[0].path, Path::new("staged"));
+    }
+
+    #[test]
+    fn worktrees_include_main_and_linked_checkouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("file.txt"), "one\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "initial"]);
+        git(root, &["branch", "feature"]);
+        let linked = tempfile::tempdir().unwrap();
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                linked.path().to_str().unwrap(),
+                "feature",
+            ],
+        );
+        let repo = Repo::discover(root).unwrap();
+        let worktrees = repo.worktrees().unwrap();
+        assert_eq!(worktrees.len(), 2);
+        assert!(worktrees.iter().any(|worktree| {
+            worktree.current && worktree.branch.as_deref() == Some("main") && !worktree.detached
+        }));
+        assert!(worktrees.iter().any(|worktree| {
+            !worktree.current
+                && worktree.branch.as_deref() == Some("feature")
+                && same_path(&worktree.path, linked.path())
+        }));
+        git(
+            root,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                linked.path().to_str().unwrap(),
+            ],
+        );
     }
 }
