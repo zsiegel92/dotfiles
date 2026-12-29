@@ -55,6 +55,7 @@ pub enum Mode {
         branches: Vec<Branch>,
         view: BranchView,
         browse: bool,
+        diff_style: Option<bool>,
         all: bool,
     },
     Explorer {
@@ -244,6 +245,14 @@ impl Screen {
             .and_then(|&index| self.entries.get(index))
     }
 
+    pub fn focus_file(&mut self, path: &Path) {
+        if let Some(index) = self.matches.iter().position(
+            |&i| matches!(&self.entries[i].item, Item::File(entry, false) if entry == path),
+        ) {
+            self.cursor = index;
+        }
+    }
+
     pub fn reload(&mut self, repo: Option<&Repo>) -> Result<()> {
         let selection = self.current().map(|entry| entry.search.clone());
         if let Mode::Branches { branches, .. } = &mut self.mode {
@@ -277,7 +286,9 @@ impl Screen {
                 if let Some(spec) = spec {
                     *comparison = repo.compare(&spec)?;
                     *editor_left = comparison.left.clone();
-                    self.title = spec;
+                    if matches!(self.reload_source, Some(ReloadSource::GraphParent)) {
+                        self.title = spec;
+                    }
                 } else {
                     *editor_left = repo
                         .resolve("HEAD")
@@ -456,6 +467,7 @@ CLI: {}",
                 branches,
                 view,
                 all,
+                browse,
                 ..
             } => {
                 let order = match view {
@@ -597,16 +609,13 @@ CLI: {}",
                         preview,
                     });
                 }
-                if let Some(repo) = repo {
-                    if repo
-                        .dirty()
-                        .map(|changes| !changes.is_empty())
-                        .unwrap_or(false)
-                    {
-                        let comparison = Comparison {
-                            left: Source::Index,
-                            right: Source::Worktree,
-                        };
+                if *browse {
+                    let comparison = Comparison {
+                        left: Source::Index,
+                        right: Source::Worktree,
+                    };
+                    let repo = repo.ok_or_else(|| anyhow!("repository required"))?;
+                    if !repo.changes(&comparison)?.is_empty() {
                         entries.insert(
                             0,
                             Entry {

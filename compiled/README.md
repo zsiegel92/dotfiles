@@ -28,7 +28,7 @@ Comment out the override line and open a new shell to return to the Unix-style c
 | --- | --- |
 | `gscode [-s] [--layout auto/top/left] [--diff-style inline/side-by-side] [-b REF \| -g \| -c A..B] [query]` | Working-tree, branch, nearest-parent, and explicit two- or three-dot comparisons. Filename/content queries, status filters, unified and side-by-side previews, editor actions, directory drill-down, diff pager, and keyboard help. |
 | `gbs [-s] [-g \| -f \| -h \| -y] [-a] [query]` | Local branch picker, nearest-parent tree, DAG and commit-graph layouts, switch-and-stay, copy branch/range, layout toggle, and pull-request action. |
-| `gbscode [gbs options] [query]` | Branch picker with nested side-by-side changed-file view. A dirty worktree row opens local changes. Returning restores the previous branch selection and query. |
+| `gbscode [gbs options] [--diff-style inline/side-by-side] [query]` | Branch picker with nested side-by-side changed-file view. A dirty worktree row opens unstaged changes. Returning restores the previous branch selection and query. |
 | `fze [--ref REF] [--start DIR] [root-or-file]` | Filesystem or committed tree explorer. A file path starts with that file selected. Esc goes up even past the starting folder. Directory navigation, recursion, filename/date sorting, file and directory previews, copy and editor actions. |
 | `gdn` | Changed paths in main..HEAD. |
 | `fzcommits FILE [--checkout] [-s] [--diff-style inline/side-by-side]` | File history, unified/side-by-side previews, open committed snapshots, parent diff, optional guarded restore. |
@@ -36,7 +36,7 @@ Comment out the override line and open a new shell to return to the Unix-style c
 | `gtree` / `gtreec` | Print the same local branch tree as gbs -g, or copy it to the clipboard. |
 | `gsadd [query]` | Stage picker with staged files preselected, Tab toggling and Ctrl-A selection. Apply or cancel with the original keys. |
 | `detach_worktree [query]` | Worktree picker with Tab multi-select. Enter detaches every selected attached worktree. Attached and detached rows are colored differently. |
-| `fzpr [-s] [-g] [query]` | Current-repository pull requests in list or stacked-tree view. Open in a browser, check out, copy the source branch, drill into branch-vs-parent changes, and inspect files with comments. `FZ_PR_PROVIDER` selects GitHub, GitLab, or Stash and defaults to Stash. |
+| `fzpr [-s] [-g] [query]` | Current-repository pull requests in list or stacked-tree view. Open in a browser, check out, copy the source branch, drill into branch-vs-parent changes, and inspect files with comments. Detects GitHub and GitLab from origin and falls back to Stash. |
 
 The pickers share Ctrl-letter shortcuts. Alt-Enter works for open/switch-and-stay, as does Ctrl-Enter when the terminal sends a distinct modified Enter event. Ctrl-J and Ctrl-K resize the selector in every picker. Arrow and modified-arrow navigation, Esc and Ctrl-C work within the nested screens.
 
@@ -82,7 +82,7 @@ A branch ancestry scan caches decoded commit parent lists across all branches. B
 
 The UI owns a screen stack, so drill-down and help require neither a new terminal process nor reconstructing the parent's picker state. The preview worker owns its own Gitoxide handle and shares an immutable comparison-summary cache with the UI repository handle. It processes the focused item first and opportunistically preloads neighboring items. New requests supersede queued work. A bounded LRU stores preview rows, and generation numbers prevent stale worktree results from being applied after a refresh. Committed previews survive view refreshes. Syntax parsing is performed by the worker, and only visible hunk source lines become owned syntax spans. The UI caches the current reflowed preview by width and diff mode, and draws only the visible physical rows during scrolling.
 
-There is no fzf, jq, bat, delta, Hunk, Python, or shell process in the read/preview pipeline. The release binary on the development Mac is approximately 10 MB, including the compressed grammar collection, and links to OS-provided libraries.
+There is no fzf, jq, bat, delta, Hunk, Python, or shell process in the read/preview pipeline. The release binary includes the compressed grammar collection and links to OS-provided libraries.
 
 Dirty-file listing always uses Gitoxide's in-process status scan, regardless of `core.fsmonitor`, `core.untrackedCache`, `FZ_FSMONITOR`, or `FZ_UNTRACKED_CACHE`. The Unix-style pickers support Git's status caches separately.
 
@@ -99,11 +99,14 @@ Dirty-file listing always uses Gitoxide's in-process status scan, regardless of 
 
 ```sh
 cargo fmt --manifest-path compiled/Cargo.toml --check
-cargo clippy --manifest-path compiled/Cargo.toml -- -D warnings
-cargo build --release --manifest-path compiled/Cargo.toml
+cargo clippy --locked --manifest-path compiled/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path compiled/Cargo.toml
+cargo build --release --locked --manifest-path compiled/Cargo.toml
 uv run --script compiled/tests/smoke.py compiled/target/release/fz
-uv run --script compiled/tests/profile.py
+bin/helpers/test_git_tui
 ```
+
+Run verification from the repository root. The Unix PTY runner runs isolated test groups concurrently. Run `uv run --script compiled/tests/profile.py` separately to profile the pickers.
 
 The smoke test uses a throwaway repository and a real PTY with a terminal parser. It exercises the compiled commands, verifies returning from a nested picker, stages an untracked file, switches branches, and checks that restoring a dirty file is blocked. It verifies the gtree output and clipboard payload through a test clipboard file, checks actual PTY screen coordinates for layout changes, inspects ANSI foreground and background colors for syntax and diff rendering, and checks that typed query characters are highlighted in the picker list.
 
@@ -136,7 +139,7 @@ Ctrl-U clears the query. In gscode, Option-Up jumps to the first match and Optio
 
 Global shortcut metadata lives in `src/shortcuts.rs`. The shared styled wrapping renderer is `view::wrap_spans`, and the inline diff palette is defined in `theme::inline_diff`. The thresholds in `text_diff.rs` limit intra-line highlighting to pairs with at least 65% shared non-whitespace graphemes and at most two contiguous edit groups.
 
-Ctrl-W in gbs and gbscode opens the selected branch's pull request. Set `FZ_PR_PROVIDER` to `github`, `gitlab`, or `stash` (Bitbucket Server/Data Center). For `fzpr`, an unset variable defaults to Stash. For Ctrl-W, the default infers the provider from the origin host and otherwise uses GitLab. GitHub, GitLab, and Stash reads use each host's published REST API. GitHub authenticates with `GH_TOKEN` or `GITHUB_TOKEN`, then `gh auth token` if those are unset. GitLab authenticates with `GITLAB_TOKEN` or `GITLAB_ACCESS_TOKEN`. Stash optionally authenticates with `FZ_STASH_TOKEN`. Browser-based branch-filtered lists are available as a fallback. For self-hosted instances use `FZ_GITHUB_URL`, `FZ_GITLAB_URL`, or `FZ_STASH_URL` (the web server base URL including any context path). For Stash, `FZ_STASH_PROJECT` and `FZ_STASH_REPO` override the project key and repository slug inferred from origin.
+Ctrl-W in gbs and gbscode opens the selected branch's pull request. Set `FZ_PR_PROVIDER` to `github`, `gitlab`, or `stash` (Bitbucket Server/Data Center). By default, `fzpr` detects GitHub and GitLab from origin and falls back to Stash. For Ctrl-W, the default infers the provider from the origin host and otherwise uses GitLab. GitHub, GitLab, and Stash reads use each host's published REST API. GitHub authenticates with `GH_TOKEN` or `GITHUB_TOKEN`, then `gh auth token` if those are unset. GitLab authenticates with `GITLAB_TOKEN` or `GITLAB_ACCESS_TOKEN`. Stash optionally authenticates with `FZ_STASH_TOKEN`. PR file comparisons use the merge base of the declared target and the source branch, preferring fetched `origin` refs and falling back to local branches. Browser-based branch-filtered lists are available as a fallback. For self-hosted instances use `FZ_GITHUB_URL`, `FZ_GITLAB_URL`, or `FZ_STASH_URL` (the web server base URL including any context path). For Stash, `FZ_STASH_PROJECT` and `FZ_STASH_REPO` override the project key and repository slug inferred from origin.
 
 ### Open VS Code at the preview location
 

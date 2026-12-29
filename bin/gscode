@@ -735,9 +735,18 @@ if [ "$1" = "--explore-file" ]; then
         current_head=$(git rev-parse --verify HEAD 2>/dev/null || true)
         compare_head=$(git rev-parse --verify "$compare_right" 2>/dev/null || true)
         if [ -n "$current_head" ] && [ "$current_head" = "$compare_head" ]; then
-            exec "$explorer" --start "$(dirname -- "$f")" "$f"
+            if [ -f "$f" ]; then
+                exec "$explorer" -- "$f"
+            fi
+            exec "$explorer" --start "$(dirname -- "$f")"
+        fi
+        if git cat-file -e "$compare_right:./$f" 2>/dev/null; then
+            exec "$explorer" --ref "$compare_right" -- "$f"
         fi
         exec "$explorer" --ref "$compare_right" --start "$(dirname -- "$f")"
+    fi
+    if [ -f "$f" ]; then
+        exec "$explorer" -- "$f"
     fi
     exec "$explorer" --start "$(dirname -- "$f")"
 fi

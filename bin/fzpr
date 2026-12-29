@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Browse pull requests for the current repository.
-# FZ_PR_PROVIDER=github|gitlab|stash selects the host (default: stash).
+# FZ_PR_PROVIDER=github|gitlab|stash selects the host (auto-detect from origin, fallback: stash).
 set -euo pipefail
 
 fzpr_help() {
@@ -9,8 +9,8 @@ Usage: fzpr [-g|--tree] [-s|--side-by-side] [-r|-m]
 
   -g, --tree         start in stacked-PR tree view
   -s, --side-by-side start with the picker above the preview
-  -r                 GitHub: PRs requesting your review
-  -m                 GitHub: your open PRs awaiting review
+  -r                 GitHub: browse PRs requesting your review across repositories
+  -m                 GitHub: browse your open PRs awaiting review across repositories
   -h                 show this help
 
 Keyboard shortcuts:
@@ -23,11 +23,11 @@ Keyboard shortcuts:
   ctrl-s     toggle side-by-side vs stacked preview
   esc        quit
 
-FZ_PR_PROVIDER selects github, gitlab, or stash. The default is stash.
+FZ_PR_PROVIDER selects github, gitlab, or stash. Detect GitHub and GitLab from origin, falling back to Stash.
 EOF
 }
 
-provider="${FZ_PR_PROVIDER:-stash}"
+provider="${FZ_PR_PROVIDER:-}"
 view=list
 stacked=0
 github_mode=repo
@@ -43,6 +43,23 @@ while [ "$#" -gt 0 ]; do
 done
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
+if [ -z "$provider" ] && [ "$github_mode" = repo ]; then
+  origin=$(git remote get-url origin)
+  host=${origin#*://}
+  host=${host%%/*}
+  host=${host##*@}
+  case "$(printf '%s' "${host%%:*}" | tr '[:upper:]' '[:lower:]')" in
+    *github*) provider=github ;;
+    *gitlab*) provider=gitlab ;;
+    *) provider=stash ;;
+  esac
+elif [ "$github_mode" != repo ]; then
+  provider=${FZ_PR_PROVIDER:-github}
+  if [ "$provider" != github ]; then
+    echo "fzpr: -r and -m require GitHub" >&2
+    exit 2
+  fi
+fi
 
 need() {
   command -v "$1" >/dev/null 2>&1 || { echo "fzpr: $1 is required" >&2; exit 1; }
@@ -80,20 +97,26 @@ list_gitlab() {
     jq -r '.[] | [.web_url // .webUrl, "#\(.iid) \(.title)  \(.source_branch) -> \(.target_branch)", .source_branch, .target_branch, (.iid|tostring)] | @tsv'
 }
 
+stash_server() {
+  if [ -n "${FZ_STASH_URL:-}" ]; then
+    printf '%s\n' "$FZ_STASH_URL"
+  else
+    git remote get-url origin | sed -E 's#^ssh://([^@]+@)?([^/:]+)(:[0-9]+)?/.*#https://\2#; s#^[^:]+://([^/]+)/.*#https://\1#; s#^[^@]+@([^:]+):.*#https://\1#'
+  fi
+}
+
 list_stash() {
   need curl
-  local ids project slug server token_args=()
+  local ids project slug server
+  local request_headers=(-H 'Accept: application/json')
   ids=$(stash_ids)
   project=${ids%% *}
   slug=${ids##* }
-  server="${FZ_STASH_URL:-}"
-  if [ -z "$server" ]; then
-    server=$(git remote get-url origin | sed -E 's#^[^:]+://([^/]+)/.*#https://\1#; s#^[^@]+@([^:]+):.*#https://\1#')
-  fi
+  server=$(stash_server)
   if [ -n "${FZ_STASH_TOKEN:-}" ]; then
-    token_args=(-H "Authorization: Bearer ${FZ_STASH_TOKEN}")
+    request_headers+=(-H "Authorization: Bearer ${FZ_STASH_TOKEN}")
   fi
-  curl --silent --fail "${token_args[@]}" -H 'Accept: application/json' \
+  curl --silent --fail "${request_headers[@]}" \
     "${server%/}/rest/api/latest/projects/${project}/repos/${slug}/pull-requests?state=OPEN&limit=100" |
     jq -r '.values[] | [.links.self[0].href, "#\(.id) \(.title)  \(.fromRef.displayId) -> \(.toRef.displayId)", .fromRef.displayId, .toRef.displayId, (.id|tostring)] | @tsv'
 }
@@ -109,6 +132,7 @@ list_rows() {
 
 tree_rows() {
   awk -F '\t' '
+    BEGIN { OFS = FS }
     {
       url[NR]=$1; display[NR]=$2; source[NR]=$3; target[NR]=$4; id[NR]=$5
       row_by_source[$3]=NR
@@ -116,12 +140,14 @@ tree_rows() {
     END {
       for (i=1; i<=NR; i++) {
         parent = row_by_source[target[i]]
-        if (parent) children[parent][++count[parent]] = i
+        if (parent && parent != i) children[parent, ++count[parent]] = i
         else roots[++root_count] = i
       }
-      for (r=1; r<=root_count; r++) render(roots[r], "", r==root_count, 0)
+      for (r=1; r<=root_count; r++) render(roots[r], "", 1, 0)
+      for (i=1; i<=NR; i++) if (!seen[i]) render(i, "", 1, 0)
     }
-    function render(i, prefix, last, depth,    conn, next, c) {
+    function render(i, prefix, last, depth,    conn, next_prefix, c) {
+      if (seen[i]++) return
       if (depth == 0) {
         print url[i], display[i], source[i], target[i], id[i]
         next_prefix = ""
@@ -130,14 +156,14 @@ tree_rows() {
         print url[i], prefix conn display[i], source[i], target[i], id[i]
         next_prefix = prefix (last ? "   " : "│  ")
       }
-      for (c=1; c<=count[i]; c++) render(children[i][c], next_prefix, c==count[i], depth+1)
+      for (c=1; c<=count[i]; c++) render(children[i, c], next_prefix, c==count[i], depth+1)
     }
   '
 }
 
 preview_window() {
   if [ "$stacked" = 1 ]; then
-    printf '%s\n' 'up,40%,wrap'
+    printf '%s\n' 'down,60%,border-top,wrap'
   else
     printf '%s\n' 'right,60%,wrap,<100(down,50%,border-top,wrap)'
   fi
@@ -157,7 +183,7 @@ open_web() {
 
 show_comments() {
   local id="$1" source="$2" target="$3"
-  local rows=""
+  local rows="" extra
   case "$provider" in
     github)
       rows=$(gh pr view "$id" --json files,comments,reviews 2>/dev/null | jq -r '
@@ -168,19 +194,20 @@ show_comments() {
       rows=$(printf '%s\n%s\n' "$rows" "$extra")
       ;;
     gitlab)
-      rows=$(glab api "merge_requests/${id}/diffs?per_page=100" | jq -r '.[] | "file\t\(.new_path // .old_path)\t\(.new_path // .old_path)"')
-      extra=$(glab api "merge_requests/${id}/discussions?per_page=100" | jq -r '.[] | .notes[]? | "comment\t\(.position.new_path // .position.old_path // "(merge request)")\t\(.author.username): \(.body|gsub("[\t\r\n]"; " "))"')
+      rows=$(glab api --paginate "projects/:id/merge_requests/${id}/diffs?per_page=100" | jq -r '.[] | "file\t\(.new_path // .old_path)\t\(.new_path // .old_path)"')
+      extra=$(glab api --paginate "projects/:id/merge_requests/${id}/discussions?per_page=100" | jq -r '.[] | .notes[]? | "comment\t\(.position.new_path // .position.old_path // "(merge request)")\t\(.author.username): \(.body|gsub("[\t\r\n]"; " "))"')
       rows=$(printf '%s\n%s\n' "$rows" "$extra")
       ;;
     stash|bitbucket)
-      local ids project slug server token_args=()
+      local ids project slug server
+      local request_headers=(-H 'Accept: application/json')
       ids=$(stash_ids); project=${ids%% *}; slug=${ids##* }
-      server="${FZ_STASH_URL:-https://localhost}"
-      [ -n "${FZ_STASH_TOKEN:-}" ] && token_args=(-H "Authorization: Bearer ${FZ_STASH_TOKEN}")
-      rows=$(curl --silent --fail "${token_args[@]}" -H 'Accept: application/json' \
+      server=$(stash_server)
+      [ -n "${FZ_STASH_TOKEN:-}" ] && request_headers+=(-H "Authorization: Bearer ${FZ_STASH_TOKEN}")
+      rows=$(curl --silent --fail "${request_headers[@]}" \
         "${server%/}/rest/api/latest/projects/${project}/repos/${slug}/pull-requests/${id}/changes?limit=100" |
         jq -r '.values[] | "file\t\(.path.toString // .path.name)\t\(.path.toString // .path.name)"')
-      extra=$(curl --silent --fail "${token_args[@]}" -H 'Accept: application/json' \
+      extra=$(curl --silent --fail "${request_headers[@]}" \
         "${server%/}/rest/api/latest/projects/${project}/repos/${slug}/pull-requests/${id}/activities?limit=100" |
         jq -r '.values[] | select(.comment) | "comment\t\(.commentAnchor.path // "(pull request)")\t\(.comment.author.displayName): \(.comment.text|gsub("[\t\r\n]"; " "))"')
       rows=$(printf '%s\n%s\n' "$rows" "$extra")
@@ -195,7 +222,7 @@ show_comments() {
   path=$(printf '%s\n' "$selected" | cut -f2)
   if [ "$kind" = file ] || [ "$kind" = comment ]; then
     if [ "$path" != "(pull request)" ] && [ "$path" != "(merge request)" ]; then
-      "$script_dir/gscode" -c "${target}..${source}" "$path" || true
+      "$script_dir/gscode" -c "${target}...${source}" "$path" || true
     fi
   fi
 }
@@ -206,9 +233,24 @@ if [ -z "$rows" ]; then
   exit 0
 fi
 
+# Review queues span repositories, so their actions use the PR URL directly.
+if [ "$github_mode" != repo ]; then
+  while true; do
+    selection=$(printf '%s\n' "$rows" | fzf --ansi --no-mouse --delimiter=$'\t' --with-nth=2 \
+      --header='enter: web, ctrl-y: copy URL, ctrl-b: copy branch, ctrl-d: diff, ctrl-p: summary, ctrl-r: reload, ctrl-s: layout' \
+      --preview='gh_fzf_preview_pr {1} summary' --preview-window="$(preview_window)" --expect=ctrl-s \
+      --bind="enter:execute-silent(gls_open_url {1}),ctrl-y:execute-silent(printf %s {1} | pbcopy)" \
+      --bind="ctrl-b:execute-silent(printf %s {3} | pbcopy)" \
+      --bind="ctrl-d:change-preview(gh_fzf_preview_pr {1} diff),ctrl-p:change-preview(gh_fzf_preview_pr {1} summary)" \
+      --bind="ctrl-r:reload(gh_pr_rows $github_mode)") || exit 0
+    [ "${selection%%$'\n'*}" = ctrl-s ] || exit 0
+    [ "$stacked" = 1 ] && stacked=0 || stacked=1
+  done
+fi
+
 while true; do
   active="$rows"
-  if [ "$view" = tree ] && [ "$github_mode" = repo ]; then
+  if [ "$view" = tree ]; then
     active=$(printf '%s\n' "$rows" | tree_rows)
   fi
   header='enter: changes, ctrl-w: web, ctrl-o: checkout, ctrl-b: copy branch, ctrl-d: comments, ctrl-g: tree/list, ctrl-s: layout'
@@ -232,19 +274,18 @@ while true; do
   fi
   [ -n "$row" ] || continue
   url=${row%%$'\t'*}
-  rest=${row#*$'\t'}
   source=$(printf '%s\n' "$row" | cut -f3)
   target=$(printf '%s\n' "$row" | cut -f4)
   id=$(printf '%s\n' "$row" | cut -f5)
   case "$key" in
     ctrl-w) open_web "$url" ;;
     ctrl-b) printf '%s' "$source" | pbcopy ;;
-    ctrl-o) git checkout "$source" ;;
+    ctrl-o) git switch -- "$source" ;;
     ctrl-d) show_comments "$id" "$source" "$target" ;;
     *)
-      parent=$("$script_dir/gparent" "$source" 2>/dev/null || true)
-      [ -n "$parent" ] || parent="$target"
-      "$script_dir/gscode" -s -c "${parent}..${source}" || true
+      args=(-c "${target}...${source}")
+      [ "$stacked" = 0 ] || args+=(-s)
+      "$script_dir/gscode" "${args[@]}" || true
       ;;
   esac
 done

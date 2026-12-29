@@ -101,20 +101,28 @@ class ProviderHandler(BaseHTTPRequestHandler):
                 "author": {"username": "test"},
                 "draft": False,
             }]
-        elif "/pull-requests" in path and path.rstrip("/").endswith("pull-requests"):
+        elif path.endswith("/pull-requests/7/changes"):
+            body = {"values": [{"path": {"toString": "a.txt"}}]}
+        elif path.endswith("/pull-requests/7/activities"):
             body = {"values": [{
-                "id": 7 if "state=OPEN" in self.path and "direction=" not in self.path else 42,
+                "comment": {"text": "Check this line", "author": {"displayName": "Reviewer"}},
+                "commentAnchor": {"path": "a.txt", "line": 1},
+            }]}
+        elif path.endswith("/pull-requests"):
+            number = 42 if "direction=" in self.path else 7
+            body = {"values": [{
+                "id": number,
                 "title": "Feature A",
                 "fromRef": {"id": "refs/heads/feature-a", "displayId": "feature-a"},
                 "toRef": {"displayId": "main"},
-                "links": {"self": [{"href": "https://stash.test/projects/PROJECT/repos/repo/pull-requests/42"}]},
+                "links": {"self": [{"href": f"https://stash.test/projects/PROJECT/repos/repo/pull-requests/{number}"}]},
                 "author": {"user": {"displayName": "Test"}},
-            }]}
-            if "direction=" not in self.path:
-                body["values"][0]["id"] = 7
-                body["values"][0]["links"]["self"][0]["href"] = (
-                    "https://stash.test/projects/PROJECT/repos/repo/pull-requests/7"
-                )
+            }], "isLastPage": True}
+            if "start=0" in self.path:
+                body = {"values": [], "isLastPage": False, "nextPageStart": 23}
+            elif "direction=" not in self.path and "start=23" not in self.path:
+                self.send_error(400)
+                return
         else:
             self.send_error(404)
             return
@@ -210,8 +218,7 @@ def exercise(binary, root):
     with Picker(binary, root, "gscode") as picker:
         # Largest changes first, then alphabetical ties.
         picker.wait("preview · multiline.py")
-        picker.wait("+")
-        picker.wait("(")
+        picker.wait("+5 -3 (8)")
         picker.send(b"\x1b[B")
         picker.wait("preview · sample.py")
         picker.send(b"\x1b\x1b[A")  # iTerm Option-Up: jump to first
@@ -257,9 +264,10 @@ def exercise(binary, root):
         picker.send(b"\x03")
         picker.close()
 
-    with Picker(binary, root, "gbscode", "feature-a") as picker:
+    with Picker(binary, root, "gbscode", "--diff-style=inline", "feature-a") as picker:
         picker.wait("feature-a")
         picker.send(b"\r")
+        picker.wait("preview · a.txt")
         picker.wait("alpha")
         picker.send(b"\x03")
         picker.wait("Branches")
@@ -313,7 +321,7 @@ def exercise(binary, root):
             "FZ_STASH_PROJECT": "PROJECT",
             "FZ_STASH_REPO": "repo",
             "FZ_STASH_TOKEN": "",
-            "GH_TOKEN": "",
+            "GH_TOKEN": "mock-github-token",
             "GITHUB_TOKEN": "",
             "GITLAB_TOKEN": "",
         }
@@ -328,7 +336,14 @@ def exercise(binary, root):
             assert log.read_text().splitlines() == expected
             picker.send(b"\x03")
             picker.close()
+    for origin in ("https://github.com/zsiegel92/dotfiles", "git@gitlab.com:project/repo.git"):
+        git("remote", "set-url", "origin", origin)
+        with Picker(binary, root, "fzpr", env={**env, "FZ_PR_PROVIDER": ""}) as picker:
+            picker.wait("Feature A")
+            picker.send(b"\x03")
+            picker.close()
     provider_server.shutdown()
+    provider_server.server_close()
 
     with Picker(binary, root, "gscode", "base") as picker:
         picker.wait("new content")
@@ -435,17 +450,27 @@ def exercise(binary, root):
         picker.close()
     assert git("diff", "--cached", "--name-only") == "scratch.txt"
 
-    linked = root / ".git" / "detach-linked"
-    git("worktree", "add", str(linked), "feature-b")
-    with Picker(binary, root, "detach_worktree", "feature-b") as picker:
-        picker.wait("feature-b")
-        picker.wait("branch")
+    with Picker(binary, root, "gsadd", "scratch") as picker:
+        picker.wait("scratch.txt")
         picker.send(b"\t")
         picker.send(b"\r")
         picker.close()
-    detached = git("-C", str(linked), "rev-parse", "--abbrev-ref", "HEAD")
-    assert detached == "HEAD"
-    git("worktree", "remove", "--force", str(linked))
+    assert git("diff", "--cached", "--name-only") == ""
+
+    linked = []
+    for branch in ("feature-a", "feature-b"):
+        path = root / ".git" / f"detach {branch}"
+        git("worktree", "add", str(path), branch)
+        linked.append(path)
+    with Picker(binary, root, "detach_worktree", "detach feature") as picker:
+        picker.wait("feature-a")
+        picker.wait("feature-b")
+        picker.send(b"\t\t\r")
+        picker.close()
+    assert git("branch", "--show-current") == "main"
+    for path in linked:
+        assert git("-C", str(path), "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+        git("worktree", "remove", str(path))
 
     with Picker(binary, root, "fze") as picker:
         picker.wait("shallow · name")
@@ -559,20 +584,71 @@ def exercise(binary, root):
             picker.send(b"\x03")
             picker.close()
 
+    editor_log.unlink()
+    with Picker(binary, root, "gbscode", "feature-a", env=env) as picker:
+        picker.wait("feature-a")
+        picker.send(b"\r")
+        picker.wait("old line 1")
+        picker.send(b"\x19")  # Ctrl-Y: open the checked-out branch in fze
+        picker.wait("shallow · name")
+        picker.wait("new line 1")
+        picker.send(b"\r")
+        deadline = time.monotonic() + 5
+        while not editor_log.exists() and time.monotonic() < deadline:
+            if select.select([picker.master], [], [], 0.05)[0]:
+                picker.stream.feed(os.read(picker.master, 65536))
+        args = editor_log.read_text().splitlines()
+        assert args == ["--goto", f"{(root / name).resolve()}:1:1"], args
+        picker.send(b"\x03")
+        picker.wait(f"side-by-side · {name}")
+        picker.send(b"\x03")
+        picker.wait("Branches")
+        picker.send(b"\x03")
+        picker.close()
+
     git("remote", "remove", "origin")
     git("remote", "add", "origin", "https://stash.test/scm/PROJECT/repo.git")
+    # Simulate fetched refs. Advance the target independently, and leave a
+    # local-only source commit. Neither belongs in the provider's PR diff.
+    git("update-ref", "refs/remotes/origin/feature-a", git("rev-parse", "HEAD~1"))
+    target_checkout = root / ".git" / "pr-target"
+    git("worktree", "add", str(target_checkout), "main")
+    (target_checkout / "target-only.txt").write_text("not in the PR\n")
+    git("-C", str(target_checkout), "add", "target-only.txt")
+    git("-C", str(target_checkout), "commit", "-m", "advance PR target")
+    git("update-ref", "refs/remotes/origin/main", git("rev-parse", "main"))
+    git("worktree", "remove", str(target_checkout))
+    with Picker(binary, root, "fze", "--ref", "feature-b", "b.txt") as picker:
+        picker.wait("beta")
+        picker.send(b"\x03")
+        picker.close()
     pr_server, pr_url = start_provider_server()
     with Picker(binary, root, "fzpr", env={
-        "FZ_PR_PROVIDER": "stash",
+        "FZ_PR_PROVIDER": "",
         "FZ_STASH_URL": pr_url,
         "FZ_STASH_PROJECT": "PROJECT",
         "FZ_STASH_REPO": "repo",
     }) as picker:
         picker.wait("Feature A")
-        picker.wait("feature-a")
+        picker.send(b"\r")
+        picker.wait("alpha")
+        display = "\n".join(picker.screen.display)
+        assert "target-only.txt" not in display and name not in display
+        picker.send(b"\x03")
+        picker.wait("Feature A")
+        picker.send(b"\x04")
+        picker.wait("Check this line")
+        picker.wait("Reviewer · line 1")
+        picker.send(b"\r")
+        picker.wait("alpha")
+        picker.send(b"\x03")
+        picker.wait("Check this line")
+        picker.send(b"\x03")
+        picker.wait("Feature A")
         picker.send(b"\x03")
         picker.close()
     pr_server.shutdown()
+    pr_server.server_close()
 
 
 if __name__ == "__main__":

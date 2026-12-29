@@ -52,7 +52,7 @@ fn command_help(command: &str) {
             println!("Usage: {command} [-s|--side-by-side] [--layout auto|top|left] [-g|--graph|--tree|-f|--full-dag|-h|--handmade-dag|-y|--git-graph] [-a|--all-ancestry] [--start-branch BRANCH] [query]");
             println!("-s / Ctrl-S stacks the picker above the preview; Ctrl-R toggles top vs left.");
             if command == "gbscode" {
-                println!("Enter opens the branch comparison. The dirty worktree row opens local changes.");
+                println!("Enter opens the branch comparison. The dirty worktree row opens unstaged changes. --diff-style inline|side-by-side sets the child diff style.");
             }
         }
         "fze" => println!("Usage: fze [--ref REF] [--start DIR] [root-or-file]\nEnter: open; Esc: up (including past the starting folder); Ctrl-X: copy; Ctrl-T: recurse; Ctrl-S: sort.\nA file path starts in that file's directory with the file selected."),
@@ -186,7 +186,7 @@ pub fn start(
                     _ => bail!("--layout requires auto, top, or left"),
                 }
             }
-            ("gscode" | "fzcommits", "--diff-style") => {
+            ("gscode" | "gbscode" | "fzcommits", "--diff-style") => {
                 diff_style = Some(match next()?.as_str() {
                     "inline" | "unified" => false,
                     "side-by-side" | "side" => true,
@@ -326,6 +326,7 @@ pub fn start(
                 branches: require()?.branches()?,
                 view,
                 browse: command == "gbscode",
+                diff_style: diff_style.take(),
                 all,
             },
             "Branches".into(),
@@ -365,39 +366,40 @@ pub fn start(
             )
         }
         "fze" => {
-            let requested = root.as_ref().map(|p| cwd.join(p));
-            let requested_canon = requested
-                .as_ref()
-                .map(|p| p.canonicalize().unwrap_or_else(|_| normalize(p)));
-            let start_file = requested_canon
-                .as_ref()
-                .filter(|path| path.is_file())
-                .cloned();
-            let mut explorer_root = if let Some(file) = &start_file {
-                file.parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| cwd.to_owned())
-            } else {
-                requested_canon.clone().unwrap_or_else(|| {
-                    repo.map(|r| r.root.clone())
-                        .unwrap_or_else(|| cwd.to_owned())
-                })
-            };
-            if start_file.is_some() {
-                if let Some(repo) = repo {
-                    if explorer_root.starts_with(&repo.root) {
-                        explorer_root = repo.root.clone();
-                    }
-                }
-            }
-            let root = explorer_root
-                .canonicalize()
-                .unwrap_or_else(|_| normalize(&explorer_root));
             let source = if let Some(reference) = value {
                 Source::Commit(require()?.resolve(&reference)?)
             } else {
                 Source::Worktree
             };
+            let requested = root.as_ref().map(|path| {
+                let path = cwd.join(path);
+                path.canonicalize().unwrap_or_else(|_| normalize(&path))
+            });
+            let mut explorer_root = requested.clone().unwrap_or_else(|| {
+                repo.map(|r| r.root.clone())
+                    .unwrap_or_else(|| cwd.to_owned())
+            });
+            let is_file = if source == Source::Worktree {
+                if !explorer_root.exists() {
+                    bail!("path does not exist: {}", explorer_root.display());
+                }
+                explorer_root.is_file()
+            } else {
+                let repo = require()?;
+                let relative = explorer_root.strip_prefix(&repo.root)?;
+                if relative.as_os_str().is_empty() || repo.directory_exists(&source, relative)? {
+                    false
+                } else if repo.blob(&source, relative)?.is_some() {
+                    true
+                } else {
+                    bail!("path does not exist in ref: {}", explorer_root.display());
+                }
+            };
+            let start_file = requested.filter(|_| is_file);
+            if start_file.is_some() {
+                explorer_root.pop();
+            }
+            let root = explorer_root;
             let mut current = if let Some(file) = &start_file {
                 file.parent()
                     .map(Path::to_path_buf)
@@ -503,12 +505,10 @@ pub fn start(
         if let Some(path) = root.as_ref() {
             let path = cwd.join(path);
             let path = path.canonicalize().unwrap_or_else(|_| normalize(&path));
-            if path.is_file() {
-                if let Some(index) = screen.matches.iter().position(|&i| {
-                    matches!(&screen.entries[i].item, Item::File(entry, false) if entry == &path)
-                }) {
-                    screen.cursor = index;
-                }
+            if let Some(index) = screen.matches.iter().position(
+                |&i| matches!(&screen.entries[i].item, Item::File(entry, false) if entry == &path),
+            ) {
+                screen.cursor = index;
             }
         }
     }

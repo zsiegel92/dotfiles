@@ -1,5 +1,5 @@
 //! Pull-request listing, comments, and browser actions for GitHub, GitLab, and Stash.
-use crate::repo::{Comparison, Repo, Source};
+use crate::repo::{Comparison, Repo};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::{
@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-pub const HELP: &str = "FZ_PR_PROVIDER=github|gitlab|stash selects the hosting provider. fzpr defaults to stash when the variable is unset. gbs/gbscode Ctrl-W infers the provider from origin and otherwise uses GitLab. FZ_GITHUB_URL, FZ_GITLAB_URL and FZ_STASH_URL override the web server base URL for self-hosted instances. FZ_STASH_PROJECT and FZ_STASH_REPO override the project key and repo slug inferred from origin. GitHub requests use GH_TOKEN or GITHUB_TOKEN, then `gh auth token` if needed. GitLab requests use GITLAB_TOKEN or GITLAB_ACCESS_TOKEN. FZ_STASH_TOKEN optionally authenticates Stash REST API requests.";
+pub const HELP: &str = "FZ_PR_PROVIDER=github|gitlab|stash selects the hosting provider. fzpr detects GitHub and GitLab from origin and otherwise uses Stash. gbs/gbscode Ctrl-W infers the provider from origin and otherwise uses GitLab. FZ_GITHUB_URL, FZ_GITLAB_URL and FZ_STASH_URL override the web server base URL for self-hosted instances. FZ_STASH_PROJECT and FZ_STASH_REPO override the project key and repo slug inferred from origin. GitHub requests use GH_TOKEN or GITHUB_TOKEN, then `gh auth token` if needed. GitLab requests use GITLAB_TOKEN or GITLAB_ACCESS_TOKEN. FZ_STASH_TOKEN optionally authenticates Stash REST API requests.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
@@ -189,46 +189,47 @@ fn command_token(program: &str, args: &[&str]) -> Option<String> {
     (!token.is_empty()).then_some(token)
 }
 
-pub fn parse_remote(repo: &Repo) -> Result<(String, String)> {
+fn parse_remote(repo: &Repo) -> Result<(String, String)> {
     let remote = repo
         .git
         .config_snapshot()
         .string("remote.origin.url")
         .context("origin remote is required")?
         .to_string();
-    let (host, path) = if let Some((_, rest)) = remote.split_once("://") {
-        rest.split_once('/').context("invalid origin URL")?
+    let (host, path, ssh) = if let Some((scheme, rest)) = remote.split_once("://") {
+        let (host, path) = rest.split_once('/').context("invalid origin URL")?;
+        (host, path, scheme == "ssh")
     } else {
-        remote.split_once(':').context("invalid origin URL")?
+        let (host, path) = remote.split_once(':').context("invalid origin URL")?;
+        (host, path, false)
     };
-    let host = host.rsplit('@').next().unwrap_or(host).to_owned();
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = if ssh {
+        host.rsplit_once(':')
+            .filter(|(_, port)| port.parse::<u16>().is_ok())
+            .map_or(host, |(host, _)| host)
+    } else {
+        host
+    };
+    anyhow::ensure!(!host.is_empty() && !path.is_empty(), "invalid origin URL");
     let path = path.trim_matches('/').trim_end_matches(".git").to_owned();
-    Ok((host, path))
+    Ok((host.to_owned(), path))
 }
 
-pub fn infer_provider(host: &str) -> Provider {
-    if host.contains("github") {
+fn remote(repo: &Repo, fallback: Provider) -> Result<Remote> {
+    let (host, path) = parse_remote(repo)?;
+    let host = host.to_ascii_lowercase();
+    let provider = if let Some(value) = env_token(&["FZ_PR_PROVIDER"]) {
+        Provider::parse(&value)?
+    } else if host.contains("github") {
         Provider::Github
+    } else if host.contains("gitlab") {
+        Provider::Gitlab
     } else if host.contains("stash") || host.contains("bitbucket") {
         Provider::Stash
     } else {
-        Provider::Gitlab
-    }
-}
-
-pub fn provider(default: Provider, host: Option<&str>) -> Result<Provider> {
-    if let Ok(value) = std::env::var("FZ_PR_PROVIDER") {
-        Provider::parse(&value)
-    } else if let Some(host) = host {
-        Ok(infer_provider(host))
-    } else {
-        Ok(default)
-    }
-}
-
-pub fn remote(repo: &Repo, default: Provider, infer: bool) -> Result<Remote> {
-    let (host, path) = parse_remote(repo)?;
-    let provider = provider(default, infer.then_some(host.as_str()))?;
+        fallback
+    };
     Ok(Remote {
         host,
         path,
@@ -257,11 +258,11 @@ fn gitlab_api(web: &str) -> String {
 }
 
 fn stash_ids(path: &str) -> Result<(String, String)> {
-    let path = path.strip_prefix("scm/").unwrap_or(path);
     let (project, slug) = path
         .rsplit_once('/')
         .context("invalid Stash project/repo path")?;
-    let project = std::env::var("FZ_STASH_PROJECT").unwrap_or_else(|_| project.to_uppercase());
+    let project = std::env::var("FZ_STASH_PROJECT")
+        .unwrap_or_else(|_| project.rsplit('/').next().unwrap_or(project).to_uppercase());
     let slug = std::env::var("FZ_STASH_REPO").unwrap_or_else(|_| slug.into());
     Ok((project, slug))
 }
@@ -310,7 +311,7 @@ fn host_for(remote: &Remote) -> Result<Box<dyn Host>> {
     }
 }
 
-fn get_json(url: &str, headers: &[(&str, String)]) -> Result<Value> {
+fn get_json(url: &str, headers: &[(&str, String)]) -> Result<(Value, bool)> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(12)))
         .build()
@@ -322,11 +323,54 @@ fn get_json(url: &str, headers: &[(&str, String)]) -> Result<Value> {
     let mut response = request
         .call()
         .with_context(|| format!("request failed: {url}"))?;
+    let next_page = response
+        .headers()
+        .get("link")
+        .and_then(|link| link.to_str().ok())
+        .is_some_and(|link| link.contains("rel=\"next\""))
+        || response
+            .headers()
+            .get("x-next-page")
+            .is_some_and(|page| !page.is_empty());
     let body = response
         .body_mut()
         .read_to_string()
         .with_context(|| format!("response body failed: {url}"))?;
-    Ok(serde_json::from_str(&body)?)
+    Ok((serde_json::from_str(&body)?, next_page))
+}
+
+fn get_rows(url: &str, headers: &[(&str, String)], provider: Provider) -> Result<Vec<Value>> {
+    let stash = provider == Provider::Stash;
+    let (parameter, mut page) = if stash { ("start", 0) } else { ("page", 1) };
+    let mut rows = Vec::new();
+    loop {
+        let (mut data, next_page) = get_json(&format!("{url}&{parameter}={page}"), headers)?;
+        let next = if stash && data["isLastPage"].as_bool() == Some(false) {
+            Some(
+                data["nextPageStart"]
+                    .as_u64()
+                    .filter(|&next| next > page)
+                    .context("invalid Stash pagination cursor")?,
+            )
+        } else if !stash && next_page {
+            Some(page + 1)
+        } else {
+            None
+        };
+        let values = if stash {
+            data.get_mut("values")
+        } else {
+            Some(&mut data)
+        };
+        let page_rows = values
+            .and_then(Value::as_array_mut)
+            .context("expected a list of results")?;
+        rows.append(page_rows);
+        match next {
+            Some(next) => page = next,
+            None => return Ok(rows),
+        }
+    }
 }
 
 fn json_str<'a>(value: &'a Value, path: &[&str]) -> &'a str {
@@ -337,10 +381,10 @@ fn json_str<'a>(value: &'a Value, path: &[&str]) -> &'a str {
     current.as_str().unwrap_or("")
 }
 
-fn json_rows(data: &Value) -> Vec<Value> {
+fn json_rows(data: &Value) -> &[Value] {
     data.as_array()
-        .cloned()
-        .or_else(|| data["values"].as_array().cloned())
+        .or_else(|| data["values"].as_array())
+        .map(Vec::as_slice)
         .unwrap_or_default()
 }
 
@@ -374,11 +418,7 @@ impl GithubHost {
         PullRequest {
             number: pr["number"].as_u64().unwrap_or(0),
             title: pr["title"].as_str().unwrap_or("").into(),
-            url: pr["html_url"]
-                .as_str()
-                .or(pr["url"].as_str())
-                .unwrap_or("")
-                .into(),
+            url: json_str(pr, &["html_url"]).into(),
             source_branch: json_str(pr, &["head", "ref"]).into(),
             target_branch: json_str(pr, &["base", "ref"]).into(),
             author: json_str(pr, &["user", "login"]).into(),
@@ -389,62 +429,63 @@ impl GithubHost {
 
 impl Host for GithubHost {
     fn list(&self) -> Result<Vec<PullRequest>> {
-        let data = get_json(
+        let data = get_rows(
             &self.repo_url("/pulls?state=open&per_page=100"),
             &self.headers(),
+            Provider::Github,
         )?;
-        Ok(json_rows(&data).iter().map(Self::parse_pr).collect())
+        Ok(data.iter().map(Self::parse_pr).collect())
     }
 
     fn comments(&self, request: &PullRequest) -> Result<Vec<CommentThread>> {
         let mut files = HashMap::<String, Vec<Comment>>::new();
-        if let Ok(changed) = get_json(
+        let changed = get_rows(
             &self.repo_url(&format!("/pulls/{}/files?per_page=100", request.number)),
             &self.headers(),
-        ) {
-            for file in json_rows(&changed) {
-                if let Some(path) = file["filename"].as_str().or(file["path"].as_str()) {
-                    files.entry(path.to_owned()).or_default();
-                }
+            Provider::Github,
+        )?;
+        for file in changed {
+            if let Some(path) = file["filename"].as_str().or(file["path"].as_str()) {
+                files.entry(path.to_owned()).or_default();
             }
         }
-        if let Ok(comments) = get_json(
+        let comments = get_rows(
             &self.repo_url(&format!("/pulls/{}/comments?per_page=100", request.number)),
             &self.headers(),
-        ) {
-            for comment in json_rows(&comments) {
-                let path = comment["path"]
-                    .as_str()
-                    .unwrap_or("(pull request)")
-                    .to_owned();
-                push_comment(
-                    &mut files,
-                    path,
-                    Comment {
-                        author: json_str(&comment, &["user", "login"]).into(),
-                        body: comment["body"].as_str().unwrap_or("").into(),
-                        line: comment["line"]
-                            .as_u64()
-                            .or(comment["original_line"].as_u64()),
-                    },
-                );
-            }
+            Provider::Github,
+        )?;
+        for comment in comments {
+            let path = comment["path"]
+                .as_str()
+                .unwrap_or("(pull request)")
+                .to_owned();
+            push_comment(
+                &mut files,
+                path,
+                Comment {
+                    author: json_str(&comment, &["user", "login"]).into(),
+                    body: comment["body"].as_str().unwrap_or("").into(),
+                    line: comment["line"]
+                        .as_u64()
+                        .or(comment["original_line"].as_u64()),
+                },
+            );
         }
-        if let Ok(comments) = get_json(
+        let comments = get_rows(
             &self.repo_url(&format!("/issues/{}/comments?per_page=100", request.number)),
             &self.headers(),
-        ) {
-            for comment in json_rows(&comments) {
-                push_comment(
-                    &mut files,
-                    "(pull request)".into(),
-                    Comment {
-                        author: json_str(&comment, &["user", "login"]).into(),
-                        body: comment["body"].as_str().unwrap_or("").into(),
-                        line: None,
-                    },
-                );
-            }
+            Provider::Github,
+        )?;
+        for comment in comments {
+            push_comment(
+                &mut files,
+                "(pull request)".into(),
+                Comment {
+                    author: json_str(&comment, &["user", "login"]).into(),
+                    body: comment["body"].as_str().unwrap_or("").into(),
+                    line: None,
+                },
+            );
         }
         Ok(threads_from(files))
     }
@@ -455,7 +496,7 @@ impl Host for GithubHost {
             self.owner,
             encode(branch)
         );
-        if let Ok(data) = get_json(&self.repo_url(&query), &self.headers()) {
+        if let Ok((data, _)) = get_json(&self.repo_url(&query), &self.headers()) {
             if let Some(url) = json_rows(&data)
                 .first()
                 .and_then(|pr| pr["html_url"].as_str())
@@ -487,82 +528,71 @@ impl GitlabHost {
 
     fn parse_mr(pr: &Value) -> PullRequest {
         PullRequest {
-            number: pr["iid"].as_u64().or(pr["id"].as_u64()).unwrap_or(0),
-            title: pr["title"].as_str().unwrap_or("").into(),
-            url: pr["web_url"]
-                .as_str()
-                .or(pr["webUrl"].as_str())
-                .unwrap_or("")
-                .into(),
-            source_branch: pr["source_branch"]
-                .as_str()
-                .or(pr["sourceBranch"].as_str())
-                .unwrap_or("")
-                .into(),
-            target_branch: pr["target_branch"]
-                .as_str()
-                .or(pr["targetBranch"].as_str())
-                .unwrap_or("")
-                .into(),
+            number: pr["iid"].as_u64().unwrap_or_default(),
+            title: json_str(pr, &["title"]).into(),
+            url: json_str(pr, &["web_url"]).into(),
+            source_branch: json_str(pr, &["source_branch"]).into(),
+            target_branch: json_str(pr, &["target_branch"]).into(),
             author: json_str(pr, &["author", "username"]).into(),
             draft: pr["draft"]
                 .as_bool()
                 .or(pr["work_in_progress"].as_bool())
-                .unwrap_or(false),
+                .unwrap_or_default(),
         }
     }
 }
 
 impl Host for GitlabHost {
     fn list(&self) -> Result<Vec<PullRequest>> {
-        let data = get_json(
+        let data = get_rows(
             &self.project_url("/merge_requests?state=opened&per_page=100"),
             &self.headers(),
+            Provider::Gitlab,
         )?;
-        Ok(json_rows(&data).iter().map(Self::parse_mr).collect())
+        Ok(data.iter().map(Self::parse_mr).collect())
     }
 
     fn comments(&self, request: &PullRequest) -> Result<Vec<CommentThread>> {
         let mut files = HashMap::<String, Vec<Comment>>::new();
-        if let Ok(data) = get_json(
+        let data = get_rows(
             &self.project_url(&format!(
                 "/merge_requests/{}/diffs?per_page=100",
                 request.number
             )),
             &self.headers(),
-        ) {
-            for file in json_rows(&data) {
-                if let Some(path) = file["new_path"].as_str().or(file["old_path"].as_str()) {
-                    files.entry(path.to_owned()).or_default();
-                }
+            Provider::Gitlab,
+        )?;
+        for file in data {
+            if let Some(path) = file["new_path"].as_str().or(file["old_path"].as_str()) {
+                files.entry(path.to_owned()).or_default();
             }
         }
-        if let Ok(data) = get_json(
+        let data = get_rows(
             &self.project_url(&format!(
                 "/merge_requests/{}/discussions?per_page=100",
                 request.number
             )),
             &self.headers(),
-        ) {
-            for discussion in json_rows(&data) {
-                for note in discussion["notes"].as_array().into_iter().flatten() {
-                    let path = note["position"]["new_path"]
-                        .as_str()
-                        .or(note["position"]["old_path"].as_str())
-                        .unwrap_or("(merge request)")
-                        .to_owned();
-                    push_comment(
-                        &mut files,
-                        path,
-                        Comment {
-                            author: json_str(note, &["author", "username"]).into(),
-                            body: note["body"].as_str().unwrap_or("").into(),
-                            line: note["position"]["new_line"]
-                                .as_u64()
-                                .or(note["position"]["old_line"].as_u64()),
-                        },
-                    );
-                }
+            Provider::Gitlab,
+        )?;
+        for discussion in data {
+            for note in discussion["notes"].as_array().into_iter().flatten() {
+                let path = note["position"]["new_path"]
+                    .as_str()
+                    .or(note["position"]["old_path"].as_str())
+                    .unwrap_or("(merge request)")
+                    .to_owned();
+                push_comment(
+                    &mut files,
+                    path,
+                    Comment {
+                        author: json_str(note, &["author", "username"]).into(),
+                        body: note["body"].as_str().unwrap_or("").into(),
+                        line: note["position"]["new_line"]
+                            .as_u64()
+                            .or(note["position"]["old_line"].as_u64()),
+                    },
+                );
             }
         }
         Ok(threads_from(files))
@@ -573,10 +603,10 @@ impl Host for GitlabHost {
             "/merge_requests?state=opened&source_branch={}&per_page=10",
             encode(branch)
         );
-        if let Ok(data) = get_json(&self.project_url(&query), &self.headers()) {
+        if let Ok((data, _)) = get_json(&self.project_url(&query), &self.headers()) {
             if let Some(url) = json_rows(&data)
                 .first()
-                .and_then(|pr| pr["web_url"].as_str().or(pr["webUrl"].as_str()))
+                .and_then(|pr| pr["web_url"].as_str())
             {
                 return Ok(url.to_owned());
             }
@@ -620,62 +650,63 @@ impl StashHost {
 
 impl Host for StashHost {
     fn list(&self) -> Result<Vec<PullRequest>> {
-        let data = get_json(
+        let data = get_rows(
             &self.repo_url("/pull-requests?state=OPEN&limit=100"),
             &self.headers(),
+            Provider::Stash,
         )?;
-        Ok(json_rows(&data).iter().map(Self::parse_pr).collect())
+        Ok(data.iter().map(Self::parse_pr).collect())
     }
 
     fn comments(&self, request: &PullRequest) -> Result<Vec<CommentThread>> {
         let mut files = HashMap::<String, Vec<Comment>>::new();
-        if let Ok(data) = get_json(
+        let data = get_rows(
             &self.repo_url(&format!(
                 "/pull-requests/{}/changes?limit=100",
                 request.number
             )),
             &self.headers(),
-        ) {
-            for file in json_rows(&data) {
-                let path = json_str(&file, &["path", "toString"]);
-                let path = if path.is_empty() {
-                    json_str(&file, &["path", "name"])
-                } else {
-                    path
-                };
-                if !path.is_empty() {
-                    files.entry(path.to_owned()).or_default();
-                }
+            Provider::Stash,
+        )?;
+        for file in data {
+            let path = json_str(&file, &["path", "toString"]);
+            let path = if path.is_empty() {
+                json_str(&file, &["path", "name"])
+            } else {
+                path
+            };
+            if !path.is_empty() {
+                files.entry(path.to_owned()).or_default();
             }
         }
-        if let Ok(data) = get_json(
+        let data = get_rows(
             &self.repo_url(&format!(
                 "/pull-requests/{}/activities?limit=100",
                 request.number
             )),
             &self.headers(),
-        ) {
-            for activity in json_rows(&data) {
-                let comment = &activity["comment"];
-                if comment.is_null() {
-                    continue;
-                }
-                let path = json_str(&activity, &["commentAnchor", "path"]).to_owned();
-                let path = if path.is_empty() {
-                    "(pull request)".into()
-                } else {
-                    path
-                };
-                push_comment(
-                    &mut files,
-                    path,
-                    Comment {
-                        author: json_str(comment, &["author", "displayName"]).into(),
-                        body: comment["text"].as_str().unwrap_or("").into(),
-                        line: activity["commentAnchor"]["line"].as_u64(),
-                    },
-                );
+            Provider::Stash,
+        )?;
+        for activity in data {
+            let comment = &activity["comment"];
+            if comment.is_null() {
+                continue;
             }
+            let path = json_str(&activity, &["commentAnchor", "path"]).to_owned();
+            let path = if path.is_empty() {
+                "(pull request)".into()
+            } else {
+                path
+            };
+            push_comment(
+                &mut files,
+                path,
+                Comment {
+                    author: json_str(comment, &["author", "displayName"]).into(),
+                    body: comment["text"].as_str().unwrap_or("").into(),
+                    line: activity["commentAnchor"]["line"].as_u64(),
+                },
+            );
         }
         Ok(threads_from(files))
     }
@@ -685,7 +716,7 @@ impl Host for StashHost {
             "/pull-requests?at=refs%2Fheads%2F{}&direction=OUTGOING&state=OPEN",
             encode(branch)
         );
-        if let Ok(data) = get_json(&self.repo_url(&query), &self.headers()) {
+        if let Ok((data, _)) = get_json(&self.repo_url(&query), &self.headers()) {
             let reference = format!("refs/heads/{branch}");
             if let Some(url) = json_rows(&data).iter().find_map(|pr| {
                 (pr["fromRef"]["id"].as_str() == Some(&reference)
@@ -707,36 +738,28 @@ impl Host for StashHost {
 }
 
 pub fn list(repo: &Repo) -> Result<Vec<PullRequest>> {
-    host_for(&remote(repo, Provider::Stash, false)?)?.list()
+    host_for(&remote(repo, Provider::Stash)?)?.list()
 }
 
 pub fn comments(repo: &Repo, request: &PullRequest) -> Result<Vec<CommentThread>> {
-    host_for(&remote(repo, Provider::Stash, false)?)?.comments(request)
+    host_for(&remote(repo, Provider::Stash)?)?.comments(request)
 }
 
 pub fn comparison(repo: &Repo, request: &PullRequest) -> Result<(Comparison, String)> {
-    let right = resolve_branch(repo, &request.source_branch)?;
-    let branches = repo.branches()?;
-    let left_name = branches
-        .iter()
-        .find(|branch| branch.name == request.source_branch)
-        .and_then(|branch| branch.parents.first().map(|&i| branches[i].name.clone()))
-        .unwrap_or_else(|| request.target_branch.clone());
-    let left = resolve_branch(repo, &left_name)
-        .or_else(|_| resolve_branch(repo, &request.target_branch))?;
-    Ok((
-        Comparison {
-            left: Source::Commit(left),
-            right: Source::Commit(right),
-        },
-        format!("{left_name}..{}", request.source_branch),
-    ))
+    let target = branch_ref(repo, &request.target_branch)?;
+    let source = branch_ref(repo, &request.source_branch)?;
+    let spec = format!("{target}...{source}");
+    Ok((repo.compare(&spec)?, spec))
 }
 
-fn resolve_branch(repo: &Repo, name: &str) -> Result<crate::repo::Oid> {
-    repo.resolve(name)
-        .or_else(|_| repo.resolve(&format!("origin/{name}")))
-        .with_context(|| format!("branch not found locally: {name}"))
+fn branch_ref(repo: &Repo, name: &str) -> Result<String> {
+    [
+        format!("refs/remotes/origin/{name}"),
+        format!("refs/heads/{name}"),
+    ]
+    .into_iter()
+    .find(|reference| repo.resolve(reference).is_ok())
+    .with_context(|| format!("branch not found locally: {name}"))
 }
 
 pub fn open_url(url: &str) -> Result<()> {
@@ -752,11 +775,10 @@ pub fn open_url(url: &str) -> Result<()> {
 }
 
 pub fn open(repo: &Repo, branch: &str) -> Result<()> {
-    let remote = remote(repo, Provider::Gitlab, true)?;
-    let host = host_for(&remote)?;
-    let fallback = host.branch_url(branch);
+    let remote = remote(repo, Provider::Gitlab)?;
+    let branch = branch.to_owned();
     std::thread::spawn(move || {
-        if let Ok(url) = fallback {
+        if let Ok(url) = host_for(&remote).and_then(|host| host.branch_url(&branch)) {
             let _ = open_url(&url);
         }
     });

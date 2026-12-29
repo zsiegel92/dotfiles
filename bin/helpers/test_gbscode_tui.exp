@@ -340,9 +340,17 @@ foreach script [list $gbscode $select_git_branch] {
 
 build_fixture $fixture_dir
 
-check_gbscode_flow $gbscode $fixture_dir
-check_no_parent $gbscode $fixture_dir
-check_start_branch $select_git_branch $fixture_dir
+set groups $argv
+if {$groups eq {}} { set groups {flow start-branch} }
+foreach group $groups {
+    switch -exact -- $group {
+        flow {
+            check_gbscode_flow $gbscode $fixture_dir
+            check_no_parent $gbscode $fixture_dir
+        }
+        start-branch { check_start_branch $select_git_branch $fixture_dir }
+        default { fail "unknown test group: $group" }
+    }
+}
 
 cleanup
-puts "PASS: all gbscode TUI tests"

@@ -78,7 +78,7 @@ Run these common commands from a Git repository.
 | `restack-cmds --no-push` | Print descendant branches and commands to restack them. |
 | `fze` / `fze --ref main` | Explore the filesystem or a committed Git tree. |
 | `fzcommits path/to/file` | Browse a file's Git history and open snapshots or diffs. Ctrl-S toggles picker layout; Ctrl-R toggles diff style. |
-| `fzpr` / `fzgl` | Browse pull requests. `fzpr` routes through `FZ_PR_PROVIDER` (`github`, `gitlab`, or `stash`; default `stash`). |
+| `fzpr` / `fzgl` | Browse pull requests. `fzpr` detects GitHub and GitLab from origin and falls back to Stash. Override with `FZ_PR_PROVIDER`. |
 
 In the interactive pickers, the on-screen legend shows available shortcuts. In gscode, press Ctrl-L for the full shortcut guide.
 

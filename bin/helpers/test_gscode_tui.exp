@@ -456,17 +456,41 @@ if {[string first {--no-sort} $picker_source] >= 0} {
     fail "gscode must let fzf rank filename matches by relevance"
 }
 
-check_shortcut_rendering $helper_dir $gscode
-check_layout_actions $gscode
-check_layout_diff_pairing $gscode
-check_current_file_preview_actions $gscode
-check_query_toggle_action $gscode
-check_compare_option_validation $gscode
-check_preview_scroll_keys $gscode
-check_open_keys $gscode
-check_change_type_modes $gscode
-resize_smoke $gscode "unified mode" [list -b HEAD~1]
-resize_smoke $gscode "side-by-side mode" [list -s -b HEAD~1]
-resize_smoke $gscode "compare mode" [list -c HEAD~1..HEAD]
-resize_smoke $gscode "side-by-side compare mode" [list -s -c HEAD~1...HEAD]
-puts "PASS: all gscode TUI smoke tests"
+set groups $argv
+if {$groups eq {}} { set groups {layout editor filters resize} }
+foreach group $groups {
+    switch -exact -- $group {
+        layout {
+            check_shortcut_rendering $helper_dir $gscode
+            check_layout_actions $gscode
+            check_layout_diff_pairing $gscode
+            check_current_file_preview_actions $gscode
+            check_query_toggle_action $gscode
+            check_compare_option_validation $gscode
+            check_preview_scroll_keys $gscode
+        }
+        editor { check_open_keys $gscode }
+        filters { check_change_type_modes $gscode }
+        resize {
+            set previous [pwd]
+            set repo [exec mktemp -d -t gscode-resize-test]
+            set git [list git -C $repo -c user.name=gscode-test -c user.email=gscode-test@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null]
+            exec {*}$git init -q
+            foreach content {old new} {
+                set file [open [file join $repo changed.txt] w]
+                puts $file $content
+                close $file
+                exec {*}$git add changed.txt
+                exec {*}$git commit -q -m $content
+            }
+            cd $repo
+            resize_smoke $gscode "unified mode" [list -b HEAD~1]
+            resize_smoke $gscode "side-by-side mode" [list -s -b HEAD~1]
+            resize_smoke $gscode "compare mode" [list -c HEAD~1..HEAD]
+            resize_smoke $gscode "side-by-side compare mode" [list -s -c HEAD~1...HEAD]
+            cd $previous
+            file delete -force $repo
+        }
+        default { fail "unknown test group: $group" }
+    }
+}

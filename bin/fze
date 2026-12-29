@@ -122,7 +122,7 @@ def preview(path, is_dir, repo, ref):
 
 def open_file(path, repo, ref, ref_label):
     head = None
-    if repo is not None:
+    if ref:
         result = subprocess.run(
             ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -238,10 +238,10 @@ def explore(args):
             parent = current.parent
             if parent == current:
                 return
-            if ref and root not in parent.parents and parent != root:
+            if ref and not parent.is_relative_to(repo):
                 return
             current = parent
-            if not ref and root not in current.parents and current != root:
+            if not current.is_relative_to(root):
                 root = current
             query = ""
             start_file = None

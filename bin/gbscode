@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Browse branches with gbs -g; Enter opens that branch's gscode -c <parent>..<branch> view, and leaving gscode returns to the branch picker.
-# Usage: gbscode [gbs options] [query]
+# Usage: gbscode [gbs options] [--diff-style inline|side-by-side] [query]
 #
 # Starts in the gbs -g tree picker with all of its keys (ctrl-enter switch+stay,
 # ctrl-g/f/h/y view switching, ctrl-w, ctrl-b, ctrl-x, ...). Other gbs view flags
@@ -25,15 +25,34 @@ pause() {
   printf '\n' >&2
 }
 
+picker_args=()
+diff_args=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --diff-style)
+      if [ "$#" -lt 2 ]; then
+        echo "gbscode: --diff-style requires inline or side-by-side" >&2
+        exit 2
+      fi
+      diff_args=(--diff-style "$2")
+      shift
+      ;;
+    --diff-style=*) diff_args=("$1") ;;
+    --) picker_args+=("$@"); break ;;
+    *) picker_args+=("$1") ;;
+  esac
+  shift
+done
+
 start_args=()
 while true; do
-  branch=$(SELECT_GIT_BRANCH_DIRTY=1 "$SCRIPT_DIR/select_git_branch" --switch-stay -g "${start_args[@]}" "$@") || exit
+  branch=$(SELECT_GIT_BRANCH_DIRTY=1 "$SCRIPT_DIR/select_git_branch" --switch-stay -g "${start_args[@]}" "${picker_args[@]}") || exit
   [ -n "$branch" ] || exit
   # Reopen the picker with the cursor on this branch when we come back.
   start_args=(--start-branch "$branch")
 
   if [ "$branch" = "__dirty_worktree__" ]; then
-    "$SCRIPT_DIR/gscode"
+    "$SCRIPT_DIR/gscode" "${diff_args[@]}"
     continue
   fi
 
@@ -43,5 +62,5 @@ while true; do
     continue
   fi
 
-  "$SCRIPT_DIR/gscode" -s -c "$parent..$branch"
+  "$SCRIPT_DIR/gscode" "${diff_args[@]}" -s -c "$parent..$branch"
 done

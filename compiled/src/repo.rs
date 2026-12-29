@@ -735,7 +735,10 @@ impl Repo {
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
-    left == right || left.canonicalize().ok() == right.canonicalize().ok()
+    left == right
+        || left
+            .canonicalize()
+            .is_ok_and(|path| right.canonicalize().is_ok_and(|other| path == other))
 }
 
 fn inaccessible_worktree(path: PathBuf, current_root: &Path) -> Worktree {

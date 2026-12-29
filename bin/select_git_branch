@@ -90,7 +90,7 @@ trap 'rm -f "$layout_state"' EXIT
 printf '%s\n' "$start_stacked" > "$layout_state"
 
 dirty_worktree_row() {
-  if [ "${SELECT_GIT_BRANCH_DIRTY:-0}" = 1 ] && [ -n "$(git status --porcelain 2>/dev/null)" ]; then
+  if [ "${SELECT_GIT_BRANCH_DIRTY:-0}" = 1 ] && git status --porcelain 2>/dev/null | awk 'substr($0, 2, 1) != " " { dirty=1 } END { exit !dirty }'; then
     printf '%s\t%s\t%s\t%s\n' "__dirty_worktree__" "dirty worktree" "WORKTREE" " "
   fi
 }
@@ -212,11 +212,11 @@ select_git_branch_fzf() {
   fi
 
   if [ "$(cat "$layout_state")" = 1 ]; then
-    fzf_args+=(--preview-window=up:40%:wrap)
+    fzf_args+=(--preview-window=down:60%:border-top:wrap)
   else
     fzf_args+=(--preview-window='right,60%,wrap,<100(down,50%,border-top,wrap)')
   fi
-  fzf_args+=(--bind="ctrl-s:transform:if [ \"\$(cat '$layout_state')\" = 1 ]; then echo 0 > '$layout_state'; echo 'change-preview-window(right,60%,wrap,<100(down,50%,border-top,wrap))'; else echo 1 > '$layout_state'; echo 'change-preview-window(up,40%,wrap)'; fi")
+  fzf_args+=(--bind="ctrl-s:transform:if [ \"\$(cat '$layout_state')\" = 1 ]; then echo 0 > '$layout_state'; echo 'change-preview-window(right,60%,wrap,<100(down,50%,border-top,wrap))'; else echo 1 > '$layout_state'; echo 'change-preview-window(down,60%,border-top,wrap)'; fi")
 
   printf '%s\n' "$rows" | fzf "${fzf_args[@]}"
 }

@@ -56,7 +56,7 @@ preview_mode() {
 
 preview_window() {
   if [[ "$stacked" == 1 ]]; then
-    printf '%s' 'up:40%:wrap'
+    printf '%s' 'down:60%:border-top:wrap'
   else
     printf '%s' 'right,60%,wrap,<100(down,50%,border-top,wrap)'
   fi
