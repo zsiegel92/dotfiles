@@ -285,6 +285,31 @@ def exercise(binary, root):
         picker.send(b"\x03")
         picker.close()
 
+    with Picker(binary, root, "gbscode", "--hide-legend", "feature",
+                env={"FZ_TEST_CLIPBOARD": str(clipboard)}) as picker:
+        picker.wait("branches> feature")
+        picker.send(b"\x1b[B")
+        picker.send(b"\x16")
+        picker.wait("ctrl-b: copy range")
+        picker.send(b"\x16")
+        picker.wait("Shortcuts")
+        picker.send(b"no-match-xyz")
+        picker.wait("no-match-xyz")
+        picker.send(b"\x16")
+        picker.wait("branches> feature")
+        assert "ctrl-b: copy range" not in "\n".join(picker.screen.display)
+        picker.send(b"\x18\x03")
+        picker.close()
+    assert clipboard.read_text() == "feature-b"
+    clipboard.unlink()
+    with Picker(binary, root, "gbs", "feature-b",
+                env={"FZ_TEST_CLIPBOARD": str(clipboard)}) as picker:
+        picker.wait("branches>")
+        picker.send(b"\x02\x03")
+        picker.close()
+    assert clipboard.read_text() == "feature-a..feature-b"
+    clipboard.unlink()
+
     with Picker(binary, root, "gbs", "feature-a") as picker:
         picker.wait("feature-a")
         git("branch", "refresh-branch")
@@ -446,6 +471,10 @@ def exercise(binary, root):
     with Picker(binary, root, "gsadd", "scratch") as picker:
         picker.wait("scratch.txt")
         picker.send(b"\t")
+        picker.send(b"\x16")
+        picker.wait("Shortcuts")
+        picker.send(b"\x16\x16")
+        picker.wait("scratch.txt")
         picker.send(b"\r")
         picker.close()
     assert git("diff", "--cached", "--name-only") == "scratch.txt"
@@ -474,10 +503,10 @@ def exercise(binary, root):
 
     with Picker(binary, root, "fze") as picker:
         picker.wait("shallow · name")
-        picker.send(b"\x13")
+        picker.send(b"\x12")
         picker.wait("shallow · modified")
         picker.wait("base.txt")
-        picker.send(b"\x13")
+        picker.send(b"\x12")
         picker.wait("shallow · added")
         picker.send(b"\x1b")  # Esc: go up past the starting folder
         picker.wait("files>")

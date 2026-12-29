@@ -366,18 +366,21 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
                 None
             };
             match handle(stack.last_mut().unwrap(), key, repo, cwd, anchor) {
-                Ok(Action::Stay) => {
-                    if crate::shortcuts::keyboard(key).is_some() {
-                        let current = stack.last().unwrap();
-                        let (selector, hide_legend) = (current.selector, current.hide_legend);
-                        for screen in &mut stack {
-                            screen.selector = selector;
-                            screen.hide_legend = hide_legend;
-                        }
+                Ok(Action::SetLegend(visible)) => {
+                    if matches!(stack.last().unwrap().mode, Mode::Help) {
+                        let help = stack.pop().unwrap();
+                        stack.last_mut().unwrap().selector = help.selector;
+                    }
+                    for screen in &mut stack {
+                        screen.hide_legend = !visible;
                     }
                 }
+                Ok(Action::Stay) => {}
                 Ok(Action::Pop) => {
-                    stack.pop();
+                    let child = stack.pop().unwrap();
+                    if let Some(parent) = stack.last_mut() {
+                        parent.selector = child.selector;
+                    }
                     if stack.is_empty() {
                         break;
                     }

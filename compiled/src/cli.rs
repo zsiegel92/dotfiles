@@ -50,12 +50,12 @@ fn command_help(command: &str) {
         }
         "gbs" | "gbscode" => {
             println!("Usage: {command} [-s|--side-by-side] [--layout auto|top|left] [-g|--graph|--tree|-f|--full-dag|-h|--handmade-dag|-y|--git-graph] [-a|--all-ancestry] [--start-branch BRANCH] [query]");
-            println!("-s / Ctrl-S stacks the picker above the preview; Ctrl-R toggles top vs left.");
+            println!("-s / Ctrl-S stacks the picker above the preview; Ctrl-R toggles top vs left. Ctrl-X copies the branch, Ctrl-B copies the range.");
             if command == "gbscode" {
                 println!("Enter opens the branch comparison. The dirty worktree row opens unstaged changes. --diff-style inline|side-by-side sets the child diff style.");
             }
         }
-        "fze" => println!("Usage: fze [--ref REF] [--start DIR] [root-or-file]\nEnter: open; Esc: up (including past the starting folder); Ctrl-X: copy; Ctrl-T: recurse; Ctrl-S: sort.\nA file path starts in that file's directory with the file selected."),
+        "fze" => println!("Usage: fze [--ref REF] [--start DIR] [root-or-file]\nEnter: open; Esc: up (including past the starting folder); Ctrl-X: copy; Ctrl-T: recurse; Ctrl-R: sort.\nA file path starts in that file's directory with the file selected."),
         "gdn" => println!("Usage: gdn\nList files changed in main..HEAD."),
         "fzcommits" => println!("Usage: fzcommits FILE [--checkout] [-s|--side-by-side] [--diff-style inline|side-by-side]\nEnter: open; Alt-Enter: open+stay; Ctrl-D: diff; Ctrl-S: picker layout; Ctrl-R: inline/two-panel diff."),
         "gtree" | "gtreec" => println!("Usage: {command}\nPrint the local branch tree (gtreec copies it)."),
@@ -64,7 +64,7 @@ fn command_help(command: &str) {
         "detach_worktree" | "detach-worktree" => println!("Usage: detach_worktree [query]\nTab: toggle; Ctrl-A: select attached worktrees; Enter: detach selected; Ctrl-C: cancel.\nRows marked branch still have a branch checked out; detached rows are already detached."),
         "fzpr" => {
             println!("Usage: fzpr [-s|--side-by-side] [--layout auto|top|left] [-g|--graph|--tree] [query]");
-            println!("Enter: branch vs parent changes; Ctrl-W: open in browser; Ctrl-O: checkout; Ctrl-B: copy branch; Ctrl-D: comments; Ctrl-G: tree/list.");
+            println!("Enter: branch vs parent changes; Ctrl-W: open in browser; Ctrl-O: checkout; Ctrl-X: copy branch; Ctrl-D: comments; Ctrl-G: tree/list.");
             println!("{}", crate::pull_request::HELP);
         }
         _ => println!("{HELP}"),
@@ -73,7 +73,7 @@ fn command_help(command: &str) {
         println!(
             "Ctrl-{}  {}  {}",
             shortcut.key.to_ascii_uppercase(),
-            shortcut.flag,
+            shortcut.flag.unwrap_or_default(),
             shortcut.description
         );
     }
@@ -158,7 +158,11 @@ pub fn start(
     let mut globals = Vec::new();
     while let Some(arg) = args.next() {
         if let Some(command) = crate::shortcuts::flag(&arg) {
-            globals.push(command);
+            if command == crate::shortcuts::Command::Layout {
+                side = true;
+            } else {
+                globals.push(command);
+            }
             continue;
         }
         let (key, inline) = arg
@@ -175,9 +179,7 @@ pub fn start(
                 query.extend(args);
                 break;
             }
-            ("gscode" | "fzcommits" | "gbs" | "gbscode" | "fzpr", "-s" | "--side-by-side") => {
-                side = true
-            }
+            (_, "-s") => side = true,
             ("gscode" | "gbs" | "gbscode" | "fzpr", "--layout") => {
                 placement = match next()?.as_str() {
                     "auto" => Placement::Auto,
@@ -471,8 +473,8 @@ pub fn start(
     use crate::shortcuts::Command;
     for command in globals.iter().copied() {
         match command {
-            Command::Refresh | Command::Shortcuts => {}
-            Command::HideLegend => screen.hide_legend = true,
+            Command::Refresh | Command::Shortcuts | Command::Copy | Command::Layout => {}
+            Command::CycleLegend => screen.hide_legend = true,
             Command::Shrink => screen.selector = screen.selector.saturating_sub(5).max(15),
             Command::Grow => screen.selector = (screen.selector + 5).min(75),
         }

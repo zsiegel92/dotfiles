@@ -131,7 +131,9 @@ See [BENCHMARKS.md](BENCHMARKS.md) for the measured backend and release-profile 
 | --- | --- | --- |
 | Ctrl-E | `--refresh` | Reload the source and preview, preserving the selected item when available. |
 | Ctrl-L | `--shortcuts` | Open the searchable shortcut guide. |
-| Ctrl-V | `--hide-legend` | Toggle the compact legend. |
+| Ctrl-V | `--hide-legend` | Cycle through hidden legend, compact legend and searchable commands. |
+| Ctrl-S | `-s` | Toggle picker layout. In fze, Ctrl-R cycles sort order. |
+| Ctrl-X | | Copy the focused branch, path, commit ID or command. Ctrl-B copies the comparison range in gbs and gbscode. |
 | Ctrl-J | `--shrink-selector` | Decrease selector size by 5%. |
 | Ctrl-K | `--grow-selector` | Increase selector size by 5%. |
 

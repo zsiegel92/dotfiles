@@ -154,20 +154,7 @@ impl Screen {
 
     pub fn placement(&self, width: u16) -> Placement {
         match self.placement {
-            Placement::Auto
-                if self.stacked
-                    && matches!(
-                        self.mode,
-                        Mode::Changes { .. }
-                            | Mode::History { .. }
-                            | Mode::Branches { .. }
-                            | Mode::PullRequests { .. }
-                            | Mode::Comments { .. }
-                    ) =>
-            {
-                Placement::Top
-            }
-            Placement::Auto if width < 90 => Placement::Top,
+            Placement::Auto if self.stacked || width < 90 => Placement::Top,
             Placement::Auto => Placement::Left,
             placement => placement,
         }
@@ -363,11 +350,10 @@ impl Screen {
             add(
                 &format!("Ctrl-{}", shortcut.key.to_ascii_uppercase()),
                 shortcut.label,
-                format!(
-                    "{}
-CLI: {}",
-                    shortcut.description, shortcut.flag
-                ),
+                match shortcut.flag {
+                    Some(flag) => format!("{}\nCLI: {flag}", shortcut.description),
+                    None => shortcut.description.into(),
+                },
             );
         }
         if !matches!(self.mode, Mode::Changes { .. }) {
@@ -388,6 +374,7 @@ CLI: {}",
             {
                 let fields: Vec<_> = line.split('\t').collect();
                 if fields.len() >= 5
+                    && !matches!(fields[1], "Ctrl-S" | "Ctrl-X")
                     && !fields[1].starts_with("Ctrl-J")
                     && !fields[1].starts_with("Ctrl-L")
                 {
@@ -897,7 +884,16 @@ CLI: {}",
     pub fn header(&self) -> String {
         let global = crate::shortcuts::GLOBAL
             .iter()
-            .map(|s| format!("ctrl-{}: {}", s.key, s.label))
+            .map(|s| {
+                let label = match (s.command, &self.mode) {
+                    (
+                        crate::shortcuts::Command::Copy,
+                        Mode::Branches { .. } | Mode::PullRequests { .. },
+                    ) => "copy branch",
+                    _ => s.label,
+                };
+                format!("ctrl-{}: {label}", s.key)
+            })
             .collect::<Vec<_>>()
             .join(" · ");
         format!("{} · {global}", self.local_header())
@@ -905,15 +901,15 @@ CLI: {}",
 
     fn local_header(&self) -> &'static str {
         match self.mode {
-            Mode::Changes {..} => "enter: code · alt-enter: open+stay · ctrl-d: code --diff · ctrl-y: browse folder · ctrl-p: current file · ctrl-s: layout · ctrl-t: filter · ctrl-w: search · ctrl-x: copy · ctrl-o/h: pager · ctrl-r: inline/two-panel diff",
-            Mode::Branches { browse: true, .. } => "enter: changes · dirty worktree: local diff · alt/ctrl-enter: switch+stay · ctrl-g/f/h/y: views · ctrl-s: layout · ctrl-r: placement · ctrl-w: PR · ctrl-b: copy branch · ctrl-x: copy range",
-            Mode::Branches {..} => "enter: select branch · alt/ctrl-enter: switch+stay · ctrl-g/f/h/y: views · ctrl-s: layout · ctrl-r: placement · ctrl-w: PR · ctrl-b: copy branch · ctrl-x: copy range",
-            Mode::Explorer {..} => "enter: open · esc: up · ctrl-x: copy · ctrl-t: recurse · ctrl-s: sort",
-            Mode::History {..} => "enter: open · alt-enter: open+stay · ctrl-d: code --diff · ctrl-s: layout · ctrl-r: inline/two-panel diff",
+            Mode::Changes {..} => "enter: code · alt-enter: open+stay · ctrl-d: code --diff · ctrl-y: browse folder · ctrl-p: current file · ctrl-t: filter · ctrl-w: search · ctrl-o/h: pager · ctrl-r: inline/two-panel diff",
+            Mode::Branches { browse: true, .. } => "enter: changes · dirty worktree: local diff · alt/ctrl-enter: switch+stay · ctrl-g/f/h/y: views · ctrl-r: placement · ctrl-w: PR · ctrl-b: copy range",
+            Mode::Branches {..} => "enter: select branch · alt/ctrl-enter: switch+stay · ctrl-g/f/h/y: views · ctrl-r: placement · ctrl-w: PR · ctrl-b: copy range",
+            Mode::Explorer {..} => "enter: open · esc: up · ctrl-t: recurse · ctrl-r: sort",
+            Mode::History {..} => "enter: open · alt-enter: open+stay · ctrl-d: code --diff · ctrl-r: inline/two-panel diff",
             Mode::Stage {..} => "tab: toggle · ctrl-a: select all · enter/alt-enter: apply · ctrl-c: cancel",
             Mode::Detach {..} => "tab: toggle · ctrl-a: select all · enter: detach · ctrl-c: cancel",
-            Mode::PullRequests {..} => "enter: changes · ctrl-w: web · ctrl-o: checkout · ctrl-b: copy branch · ctrl-d: comments · ctrl-g: tree · ctrl-s: layout · ctrl-r: placement",
-            Mode::Comments {..} => "enter: file diff · ctrl-d: code --diff · ctrl-p: current file · ctrl-s: layout · ctrl-r: inline/two-panel diff",
+            Mode::PullRequests {..} => "enter: changes · ctrl-w: web · ctrl-o: checkout · ctrl-d: comments · ctrl-g: tree · ctrl-r: placement",
+            Mode::Comments {..} => "enter: file diff · ctrl-d: code --diff · ctrl-p: current file · ctrl-r: inline/two-panel diff",
             Mode::Help => "ctrl-l / esc: back",
             Mode::Pager { .. } => "j/k: scroll · space/b: page · n/N: hunk · g/G: ends · q: back",
         }
