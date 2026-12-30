@@ -7,7 +7,7 @@ An experimental native implementation of the dotfiles Git, filesystem, worktree,
 Build with Rust 1.95 or newer and the platform linker. Gitoxide, Imara Diff, Syntactic and the compression backend are pure Rust. On macOS the system linker and SDK come with Xcode Command Line Tools.
 
 ```sh
-cargo build --release --manifest-path compiled/Cargo.toml
+make build
 ./compiled/target/release/fz gbscode
 ./compiled/target/release/fz gscode -s -c main..HEAD
 ./compiled/target/release/fz fze --ref main
@@ -98,15 +98,10 @@ Dirty-file listing always uses Gitoxide's in-process status scan, regardless of 
 ## Verification
 
 ```sh
-cargo fmt --manifest-path compiled/Cargo.toml --check
-cargo clippy --locked --manifest-path compiled/Cargo.toml --all-targets -- -D warnings
-cargo test --locked --manifest-path compiled/Cargo.toml
-cargo build --release --locked --manifest-path compiled/Cargo.toml
-uv run --script compiled/tests/smoke.py compiled/target/release/fz
-bin/helpers/test_git_tui
+make check
 ```
 
-Run verification from the repository root. The Unix PTY runner runs isolated test groups concurrently. Run `uv run --script compiled/tests/profile.py` separately to profile the pickers.
+Run verification from the repository root. Use `make fmt` to format Rust code, `make fmt-check` to check formatting, and `make lint` to run Clippy. `make test` runs all three test suites, also available individually as `make test-rust`, `make test-smoke`, and `make test-shell`. The Unix PTY runner runs isolated test groups concurrently. Run `uv run --script compiled/tests/profile.py` separately to profile the pickers.
 
 The smoke test uses a throwaway repository and a real PTY with a terminal parser. It exercises the compiled commands, verifies returning from a nested picker, stages an untracked file, switches branches, and checks that restoring a dirty file is blocked. It verifies the gtree output and clipboard payload through a test clipboard file, checks actual PTY screen coordinates for layout changes, inspects ANSI foreground and background colors for syntax and diff rendering, and checks that typed query characters are highlighted in the picker list.
 

@@ -86,11 +86,13 @@ In the interactive pickers, the on-screen legend shows available shortcuts. In g
 
 The Rust implementation in [compiled/](compiled/) supports the shared Git, filesystem, worktree, and pull-request pickers with a shared terminal UI, native Git reads, cached asynchronous previews and syntax-highlighted diffs.
 
-Build it with Rust 1.95 or newer and the platform linker. The Git and syntax-highlighting dependencies are pure Rust. Build it after sourcing `source_all`.
+Build it from the repository root with Rust 1.95 or newer and the platform linker. The Git and syntax-highlighting dependencies are pure Rust.
 
 ```sh
-cargo build --release --locked --manifest-path "$DOTFILES_DIR/compiled/Cargo.toml"
+make build
 ```
+
+Run `make check` for formatting, linting, and tests, or `make lint` and `make test` separately. Use `make fmt` to apply Rust formatting.
 
 The executable is built at `compiled/target/release/fz`. After sourcing `source_all`, you can run the compiled tools as `fz` subcommands:
 
