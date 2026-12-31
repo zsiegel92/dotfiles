@@ -66,7 +66,8 @@ pub enum Mode {
         sort: usize,
     },
     History {
-        path: PathBuf,
+        path: Option<PathBuf>,
+        tip: Option<Oid>,
         checkout: bool,
     },
     Stage {
@@ -86,9 +87,7 @@ pub enum Mode {
         threads: Vec<CommentThread>,
     },
     Help,
-    Pager {
-        changeset: bool,
-    },
+    Pager,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +117,8 @@ pub struct Screen {
     pub stacked: bool,
     pub invert_diff: bool,
     pub selector: u16,
+    pub trail: String,
+    pub hide_breadcrumbs: bool,
     pub hide_legend: bool,
     pub start_help: bool,
     pub reload_source: Option<ReloadSource>,
@@ -138,6 +139,8 @@ impl Screen {
             cursor: 0,
             scroll: 0,
             selector: 45,
+            trail: String::new(),
+            hide_breadcrumbs: false,
             hide_legend: false,
             start_help: false,
             reload_source: None,
@@ -167,7 +170,7 @@ impl Screen {
     /// Side-by-side diffs default to the stacked picker layout. `invert_diff`
     /// flips that pairing so an independent diff-style toggle survives Ctrl-S.
     pub fn diff_side_by_side(&self, width: u16) -> bool {
-        if matches!(self.mode, Mode::Pager { .. }) {
+        if matches!(self.mode, Mode::Pager) {
             return true;
         }
         self.picker_stacked(width) != self.invert_diff
@@ -346,6 +349,9 @@ impl Screen {
                 preview: Preview::Text(description),
             });
         };
+        if let Some(link) = self.link() {
+            add(&link.key(), link.label(), link.label().into());
+        }
         for shortcut in crate::shortcuts::GLOBAL {
             add(
                 &format!("Ctrl-{}", shortcut.key.to_ascii_uppercase()),
@@ -374,7 +380,10 @@ impl Screen {
             {
                 let fields: Vec<_> = line.split('\t').collect();
                 if fields.len() >= 5
-                    && !matches!(fields[1], "Ctrl-S" | "Ctrl-X")
+                    && !matches!(
+                        fields[1],
+                        "Ctrl-S" | "Ctrl-X" | "Ctrl-H" | "Ctrl-F" | "Ctrl-N"
+                    )
                     && !fields[1].starts_with("Ctrl-J")
                     && !fields[1].starts_with("Ctrl-L")
                 {
@@ -682,18 +691,21 @@ impl Screen {
                     });
                 }
             }
-            Mode::History { path, .. } => {
+            Mode::History { path, tip, .. } => {
                 let repo = repo.ok_or_else(|| anyhow!("repository required"))?;
                 let walk = repo
                     .git
-                    .rev_walk([repo.resolve("HEAD")?])
+                    .rev_walk([match tip {
+                        Some(id) => *id,
+                        None => repo.resolve("HEAD")?,
+                    }])
                     .sorting(gix::revision::walk::Sorting::DateOrder)
                     .all()?;
                 let mut signatures = HashMap::new();
                 for info in walk {
                     let info = info?;
                     let oid = info.id;
-                    if info.parent_ids.len() > 1 {
+                    if path.is_some() && info.parent_ids.len() > 1 {
                         continue;
                     }
                     let left = info
@@ -706,41 +718,49 @@ impl Screen {
                         left,
                         right: Source::Commit(oid),
                     };
-                    let mut signature = |id| -> Result<_> {
-                        if let std::collections::hash_map::Entry::Vacant(entry) =
-                            signatures.entry(id)
-                        {
-                            entry.insert(repo.path_signature(id, path)?);
+                    if let Some(path) = path {
+                        let mut signature = |id| -> Result<_> {
+                            if let std::collections::hash_map::Entry::Vacant(entry) =
+                                signatures.entry(id)
+                            {
+                                entry.insert(repo.path_signature(id, path)?);
+                            }
+                            Ok(signatures[&id])
+                        };
+                        let current = signature(oid)?;
+                        let previous = match comparison.left {
+                            Source::Commit(parent) => signature(parent)?,
+                            _ => None,
+                        };
+                        if current == previous {
+                            continue;
                         }
-                        Ok(signatures[&id])
-                    };
-                    let current = signature(oid)?;
-                    let previous = match comparison.left {
-                        Source::Commit(parent) => signature(parent)?,
-                        _ => None,
-                    };
-                    if current == previous {
-                        continue;
                     }
                     let commit = repo.git.find_commit(oid)?;
                     let date = commit
                         .time()?
                         .format_or_unix(gix::date::time::format::SHORT);
+                    let summary = clean(&commit.message()?.summary().to_string());
                     let label = format!(
                         "{} {} {} {}",
                         &oid.to_string()[..12],
                         date,
                         commit.author()?.name,
-                        commit.message()?.summary()
+                        summary
                     );
                     entries.push(Entry {
                         search: label.clone(),
                         label,
                         item: Item::Commit(oid),
-                        preview: Preview::Diff {
-                            path: path.clone(),
-                            comparison,
-                            staged: None,
+                        preview: match path {
+                            Some(path) => Preview::Diff {
+                                path: path.clone(),
+                                comparison,
+                                staged: None,
+                            },
+                            None => Preview::Branch {
+                                comparisons: vec![(summary, comparison)],
+                            },
                         },
                     });
                 }
@@ -812,7 +832,7 @@ impl Screen {
                     });
                 }
             }
-            Mode::Pager { .. } => return Ok(()),
+            Mode::Pager => return Ok(()),
             Mode::Help => return Ok(()),
         }
         self.content_cache.clear();
@@ -881,6 +901,14 @@ impl Screen {
         self.scroll = 0;
     }
 
+    pub fn link(&self) -> Option<Link> {
+        match self.mode {
+            Mode::Changes { .. } => Some(Link::File),
+            Mode::History { path: Some(_), .. } => Some(Link::Commit),
+            Mode::History { path: None, .. } => Some(Link::EnterCommit),
+            _ => None,
+        }
+    }
     pub fn header(&self) -> String {
         let global = crate::shortcuts::GLOBAL
             .iter()
@@ -896,22 +924,27 @@ impl Screen {
             })
             .collect::<Vec<_>>()
             .join(" · ");
-        format!("{} · {global}", self.local_header())
+        let link = self
+            .link()
+            .map(|l| format!("{}: {} · ", l.key(), l.label()))
+            .unwrap_or_default();
+        format!("{link}{} · {global}", self.local_header())
     }
 
     fn local_header(&self) -> &'static str {
         match self.mode {
-            Mode::Changes {..} => "enter: code · alt-enter: open+stay · ctrl-d: code --diff · ctrl-y: browse folder · ctrl-p: current file · ctrl-t: filter · ctrl-w: search · ctrl-o/h: pager · ctrl-r: inline/two-panel diff",
+            Mode::Changes {..} => "enter: code · alt-enter: open+stay · ctrl-d: code --diff · ctrl-y: browse folder · ctrl-p: current file · ctrl-t: filter · ctrl-w: search · ctrl-o: pager · ctrl-r: inline/two-panel diff",
             Mode::Branches { browse: true, .. } => "enter: changes · dirty worktree: local diff · alt/ctrl-enter: switch+stay · ctrl-g/f/h/y: views · ctrl-r: placement · ctrl-w: PR · ctrl-b: copy range",
             Mode::Branches {..} => "enter: select branch · alt/ctrl-enter: switch+stay · ctrl-g/f/h/y: views · ctrl-r: placement · ctrl-w: PR · ctrl-b: copy range",
             Mode::Explorer {..} => "enter: open · esc: up · ctrl-t: recurse · ctrl-r: sort",
+            Mode::History {path:None,..} => "type: filter",
             Mode::History {..} => "enter: open · alt-enter: open+stay · ctrl-d: code --diff · ctrl-r: inline/two-panel diff",
             Mode::Stage {..} => "tab: toggle · ctrl-a: select all · enter/alt-enter: apply · ctrl-c: cancel",
             Mode::Detach {..} => "tab: toggle · ctrl-a: select all · enter: detach · ctrl-c: cancel",
             Mode::PullRequests {..} => "enter: changes · ctrl-w: web · ctrl-o: checkout · ctrl-d: comments · ctrl-g: tree · ctrl-r: placement",
             Mode::Comments {..} => "enter: file diff · ctrl-d: code --diff · ctrl-p: current file · ctrl-r: inline/two-panel diff",
             Mode::Help => "ctrl-l / esc: back",
-            Mode::Pager { .. } => "j/k: scroll · space/b: page · n/N: hunk · g/G: ends · q: back",
+            Mode::Pager => "j/k: scroll · space/b: page · n/N: hunk · g/G: ends · q: back",
         }
     }
 }
@@ -929,6 +962,39 @@ fn walk_fs(dir: &Path, recursive: bool, out: &mut Vec<(PathBuf, bool)>) -> Resul
         }
     }
     Ok(())
+}
+#[derive(Clone, Copy)]
+pub enum Link {
+    File,
+    Commit,
+    EnterCommit,
+}
+impl Link {
+    fn control(self) -> Option<char> {
+        match self {
+            Self::File => Some('f'),
+            Self::Commit => Some('g'),
+            Self::EnterCommit => None,
+        }
+    }
+    pub fn accepts(self, key: crossterm::event::KeyEvent) -> bool {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        match self.control() {
+            Some(c) => key.code == KeyCode::Char(c) && key.modifiers == KeyModifiers::CONTROL,
+            None => key.code == KeyCode::Enter && key.modifiers.is_empty(),
+        }
+    }
+    fn key(self) -> String {
+        self.control()
+            .map(|c| format!("ctrl-{c}"))
+            .unwrap_or("enter".into())
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::File => "file history",
+            Self::Commit | Self::EnterCommit => "commit changes",
+        }
+    }
 }
 pub fn change_screen(
     comparison: Comparison,
@@ -993,6 +1059,64 @@ mod tests {
             String::new(),
             false,
         )
+    }
+
+    #[test]
+    fn navigation_keys_are_discoverable_and_do_not_shadow_global_commands() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let history = |path| {
+            Screen::new(
+                Mode::History {
+                    path,
+                    checkout: false,
+                    tip: None,
+                },
+                String::new(),
+                String::new(),
+                false,
+            )
+        };
+        for (screen, key, label) in [
+            (
+                changes(),
+                KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+                "file history",
+            ),
+            (
+                history(None),
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                "commit changes",
+            ),
+            (
+                history(Some("example".into())),
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+                "commit changes",
+            ),
+        ] {
+            let link = screen.link().unwrap();
+            assert!(link.accepts(key));
+            assert!(crate::shortcuts::keyboard(key).is_none());
+            assert!(screen
+                .header()
+                .contains(&format!("{}: {label}", link.key())));
+            let guide = screen.help();
+            assert_eq!(
+                guide
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.label == format!("{}  {label}", link.key()))
+                    .count(),
+                1
+            );
+            assert!(!guide
+                .entries
+                .iter()
+                .any(|entry| entry.label.starts_with("Ctrl-H ")));
+            assert!(guide
+                .entries
+                .iter()
+                .any(|entry| entry.search.contains("--no-breadcrumbs")));
+        }
     }
 
     #[test]

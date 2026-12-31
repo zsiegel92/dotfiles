@@ -29,6 +29,7 @@ picker_args=()
 diff_args=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --no-breadcrumbs) export FZ_HIDE_TRAIL=1 ;;
     --diff-style)
       if [ "$#" -lt 2 ]; then
         echo "gbscode: --diff-style requires inline or side-by-side" >&2
@@ -50,6 +51,7 @@ while true; do
   [ -n "$branch" ] || exit
   # Reopen the picker with the cursor on this branch when we come back.
   start_args=(--start-branch "$branch")
+  export FZ_TRAIL="Branches › " FZ_PARENT=Branches FZ_LAYER="$branch"
 
   if [ "$branch" = "__dirty_worktree__" ]; then
     "$SCRIPT_DIR/gscode" "${diff_args[@]}"

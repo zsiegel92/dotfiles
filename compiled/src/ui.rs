@@ -163,6 +163,21 @@ fn requested(screen: &Screen, repo: Option<&Repo>) -> Option<Preview> {
     Some(entry.preview.clone())
 }
 
+fn push_layer(stack: &mut Vec<Screen>, mut screen: Screen) {
+    let parent = stack.last().unwrap();
+    screen.hide_breadcrumbs = parent.hide_breadcrumbs;
+    screen.trail = stack
+        .iter()
+        .rev()
+        .take(2)
+        .rev()
+        .map(|s| format!("{} › ", s.title.chars().take(14).collect::<String>()))
+        .collect();
+    screen.hide_legend = parent.hide_legend;
+    screen.selector = parent.selector;
+    stack.push(screen);
+}
+
 pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
     // Interactive panels rely on colors for status, syntax and selection,
     // just as the legacy previews explicitly request colored output.
@@ -177,10 +192,8 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
         let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
         let mut stack = vec![first];
         if stack[0].start_help {
-            let mut help = stack[0].help();
-            help.hide_legend = stack[0].hide_legend;
-            help.selector = stack[0].selector;
-            stack.push(help);
+            let help = stack[0].help();
+            push_layer(&mut stack, help);
         }
         let worker = Worker::new(repo.map(Repo::worker_handle).transpose()?);
         let mut generation = 0;
@@ -327,7 +340,7 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
                 continue;
             }
             status.clear();
-            if let Mode::Pager { changeset: false } = stack.last().unwrap().mode {
+            if let Mode::Pager = stack.last().unwrap().mode {
                 if let event::KeyCode::Char(direction @ ('n' | 'N')) = key.code {
                     if let Some((_, _, lines)) = &rendered {
                         let screen = stack.last_mut().unwrap();
@@ -366,6 +379,11 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
                 None
             };
             match handle(stack.last_mut().unwrap(), key, repo, cwd, anchor) {
+                Ok(Action::ToggleBreadcrumbs) => {
+                    for layer in &mut stack {
+                        layer.hide_breadcrumbs = !layer.hide_breadcrumbs;
+                    }
+                }
                 Ok(Action::SetLegend(visible)) => {
                     if matches!(stack.last().unwrap().mode, Mode::Help) {
                         let help = stack.pop().unwrap();
@@ -385,11 +403,8 @@ pub fn run_ui(first: Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> {
                         break;
                     }
                 }
-                Ok(Action::Push(mut screen)) => {
-                    let parent = stack.last().unwrap();
-                    screen.hide_legend = parent.hide_legend;
-                    screen.selector = parent.selector;
-                    stack.push(*screen);
+                Ok(Action::Push(screen)) => {
+                    push_layer(&mut stack, *screen);
                 }
                 Ok(Action::Refresh) => {
                     terminal.draw(|frame| {

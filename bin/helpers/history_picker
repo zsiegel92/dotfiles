@@ -1,0 +1,10 @@
+# Sourced by Bash and Zsh after allocating the picker's temporary layout file.
+export FZ_NAV="$1/history_navigation"
+if [ -z "${FZ_TRAIL_STATE:-}" ]; then
+    export FZ_TRAIL_STATE="$2.trail"
+    if [ -n "${FZ_HIDE_TRAIL:-}" ]; then echo hidden > "$FZ_TRAIL_STATE"; fi
+fi
+trail_args=(
+    --border --border-label="$("$FZ_NAV" label)"
+    --bind 'ctrl-n:transform-border-label("$FZ_NAV" toggle)'
+)

@@ -31,12 +31,14 @@ Comment out the override line and open a new shell to return to the Unix-style c
 | `gbscode [gbs options] [--diff-style inline/side-by-side] [query]` | Branch picker with nested side-by-side changed-file view. A dirty worktree row opens unstaged changes. Returning restores the previous branch selection and query. |
 | `fze [--ref REF] [--start DIR] [root-or-file]` | Filesystem or committed tree explorer. A file path starts with that file selected. Esc goes up even past the starting folder. Directory navigation, recursion, filename/date sorting, file and directory previews, copy and editor actions. |
 | `gdn` | Changed paths in main..HEAD. |
-| `fzcommits FILE [--checkout] [-s] [--diff-style inline/side-by-side]` | File history, unified/side-by-side previews, open committed snapshots, parent diff, optional guarded restore. |
+| `fzcommits [FILE] [--checkout] [-s] [--diff-style inline/side-by-side]` | File history, unified/side-by-side previews, open committed snapshots, parent diff, optional guarded restore. |
 | `restack-cmds [--no-push]` | Print the inferred descendant tree and restack commands. |
 | `gtree` / `gtreec` | Print the same local branch tree as gbs -g, or copy it to the clipboard. |
 | `gsadd [query]` | Stage picker with staged files preselected, Tab toggling and Ctrl-A selection. Apply or cancel with the original keys. |
 | `detach_worktree [query]` | Worktree picker with Tab multi-select. Enter detaches every selected attached worktree. Attached and detached rows are colored differently. |
 | `fzpr [-s] [-g] [query]` | Current-repository pull requests in list or stacked-tree view. Open in a browser, check out, copy the source branch, drill into branch-vs-parent changes, and inspect files with comments. Detects GitHub and GitLab from origin and falls back to Stash. |
+
+Run `fzcommits` without a path to search commits reachable from HEAD. Enter opens the selected commit against its first parent (an empty tree for the initial commit). From any change list, Ctrl-F follows the selected path back from the comparison’s right side or HEAD for local changes. Ctrl-G in file history opens the entire highlighted commit. Esc returns one layer after resetting any layout overrides. Ctrl-N toggles the nested trail. Use `--no-breadcrumbs` to start with it hidden.
 
 The pickers share Ctrl-letter shortcuts. Alt-Enter works for open/switch-and-stay, as does Ctrl-Enter when the terminal sends a distinct modified Enter event. Ctrl-J and Ctrl-K resize the selector in every picker. Arrow and modified-arrow navigation, Esc and Ctrl-C work within the nested screens.
 

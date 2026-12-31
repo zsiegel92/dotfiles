@@ -5,8 +5,12 @@ set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 usage() {
   cat <<'HELP'
-Usage: fzcommits <file> [--checkout] [-s|--side-by-side] [--diff-style inline|side-by-side]
+Usage: fzcommits [file] [--checkout] [-s|--side-by-side] [--diff-style inline|side-by-side]
 
+Without a file, Enter opens the selected commit against its first parent.
+Ctrl-G      Open commit changes from file history (Ctrl-F returns to history for a selected file)
+Ctrl-N      Toggle nested breadcrumbs (--no-breadcrumbs starts hidden)
+Esc         Return to the previous picker
 Enter       Open the selected commit's file in VS Code
 Alt-Enter   Open the file and stay in the picker (Ctrl-Enter if supported)
 Ctrl-D      Open the commit's parent vs commit diff in VS Code
@@ -68,6 +72,10 @@ commit_diff() {
 }
 
 preview_commit() {
+  if [[ -z "$FZC_FILE" ]]; then
+    git show --color=always --stat --diff-merges=first-parent "$2"
+    return
+  fi
   if [[ "$1" == unified ]]; then
     commit_diff "$2"
   elif command -v delta >/dev/null 2>&1; then
@@ -144,6 +152,7 @@ SIDE_BY_SIDE=0
 DIFF_STYLE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --no-breadcrumbs) export FZ_HIDE_TRAIL=1 ;;
     --checkout) USE_CHECKOUT=1 ;;
     -s|--side-by-side) SIDE_BY_SIDE=1 ;;
     --diff-style)
@@ -160,13 +169,15 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
-if [[ -z "$FILE" ]]; then
+if [[ -z "$FILE" && "$USE_CHECKOUT" == 1 ]]; then
   usage
   exit 1
 fi
 
 FZC_LAYOUT_STATE=$(mktemp "${TMPDIR:-/tmp}/fzcommits-layout.XXXXXX") || exit 1
-trap 'rm -f "$FZC_LAYOUT_STATE"' EXIT
+trap 'rm -f "$FZC_LAYOUT_STATE" "$FZC_LAYOUT_STATE.trail"' EXIT
+source "$SCRIPT_DIR/helpers/history_picker" "$SCRIPT_DIR/helpers" "$FZC_LAYOUT_STATE"
+export FZ_LAYER="${FILE:-Commits}"
 stacked=$SIDE_BY_SIDE
 invert=0
 if [[ -n "$DIFF_STYLE" ]]; then
@@ -185,7 +196,7 @@ fi
 write_layout
 export FZC_LAYOUT_STATE
 
-if diff_side_by_side && ! command -v delta >/dev/null 2>&1; then
+if [[ -n "$FILE" ]] && diff_side_by_side && ! command -v delta >/dev/null 2>&1; then
   echo "fzcommits: side-by-side mode requires delta (https://github.com/dandavison/delta)." >&2
   exit 1
 fi
@@ -209,12 +220,25 @@ fi
 enter_label='open file'
 [[ "$USE_CHECKOUT" == 1 ]] && enter_label='checkout file'
 
+changes='execute("$FZ_NAV" commit {1})+transform-border-label("$FZ_NAV" label)'
+if [[ -z "$FILE" ]]; then
+  next_layout='down:60%|right:60%'
+  [[ "$stacked" == 1 ]] && next_layout='right:60%|down:60%'
+  git log --abbrev=12 --format='%H %h %as %an %s' HEAD |
+    fzf "${trail_args[@]}" --no-multi --no-mouse --with-nth=2.. \
+      --preview '"$FZC_SELF" --preview unified {1}' --preview-window "$(preview_window)" \
+      --preview-label ' commit summary ' --header 'enter: commit changes · ctrl-s: layout · ctrl-n: breadcrumbs' \
+      --bind "enter:$changes" --bind "ctrl-s:change-preview-window($next_layout)"
+  exit $?
+fi
+
 commit=$( "$SCRIPT_DIR/helpers/listCommitsThatAffectFile" "$FILE" |
-  fzf --wrap --no-mouse --no-multi \
+  fzf "${trail_args[@]}" --wrap --no-mouse --no-multi \
+    --bind "ctrl-g:$changes" \
     --preview "\"\$FZC_SELF\" --preview $(preview_mode) {1}" \
     --preview-label "$(preview_label)" \
     --preview-window "$(preview_window)" \
-    --header "enter: $enter_label · $open_stay_key: open+stay · ctrl-d: code --diff · ctrl-s: layout · ctrl-r: inline/two-panel diff" \
+    --header "ctrl-g: commit changes · ctrl-n: breadcrumbs · enter: $enter_label · $open_stay_key: open+stay · ctrl-d: code --diff · ctrl-s: layout · ctrl-r: inline/two-panel diff" \
     --bind 'ctrl-s:transform("$FZC_SELF" --toggle-preview)' \
     --bind 'ctrl-r:transform("$FZC_SELF" --toggle-diff-style)' \
     --bind "$open_stay_key:execute(\"\$FZC_SELF\" --open file {1})" \

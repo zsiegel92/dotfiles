@@ -30,7 +30,7 @@ Worktrees
 
 Filesystem
   fze                 Explore a directory or open a file
-  fzcommits           Browse a file's history
+  fzcommits           Browse commits or a file's history
 
 Pull requests
   fzpr                Browse pull requests for the current repository
@@ -45,7 +45,7 @@ fn command_help(command: &str) {
             println!("Ctrl-R toggles inline vs side-by-side diffs without changing picker layout.");
             for line in include_str!("../../bin/helpers/gscode_shortcuts.tsv").lines().filter(|line| !line.starts_with('#')) {
                 let fields: Vec<_> = line.split('\t').collect();
-                if fields.len() >= 5 {println!("{}: {}", fields[1].replace("@open_stay@", "Alt-Enter / Ctrl-Enter"), fields[4].replace("last / first", "first / last"));}
+                if fields.len() >= 5 && !matches!(fields[1], "Ctrl-H" | "Ctrl-N") {println!("{}: {}", fields[1].replace("@open_stay@", "Alt-Enter / Ctrl-Enter"), fields[4].replace("last / first", "first / last"));}
             }
         }
         "gbs" | "gbscode" => {
@@ -57,7 +57,7 @@ fn command_help(command: &str) {
         }
         "fze" => println!("Usage: fze [--ref REF] [--start DIR] [root-or-file]\nEnter: open; Esc: up (including past the starting folder); Ctrl-X: copy; Ctrl-T: recurse; Ctrl-R: sort.\nA file path starts in that file's directory with the file selected."),
         "gdn" => println!("Usage: gdn\nList files changed in main..HEAD."),
-        "fzcommits" => println!("Usage: fzcommits FILE [--checkout] [-s|--side-by-side] [--diff-style inline|side-by-side]\nEnter: open; Alt-Enter: open+stay; Ctrl-D: diff; Ctrl-S: picker layout; Ctrl-R: inline/two-panel diff."),
+        "fzcommits" => println!("Usage: fzcommits [FILE] [--checkout] [-s|--side-by-side] [--diff-style inline|side-by-side]\nWithout FILE, Enter opens commit changes. Ctrl-F opens file history from changes. With FILE, Ctrl-G opens commit changes. Enter: open; Alt-Enter: open+stay; Ctrl-D: diff; Ctrl-S: picker layout; Ctrl-R: inline/two-panel diff."),
         "gtree" | "gtreec" => println!("Usage: {command}\nPrint the local branch tree (gtreec copies it)."),
         "restack-cmds" => println!("Usage: restack-cmds [--push|--no-push]\nPrint descendant tree and restack commands."),
         "gsadd" => println!("Usage: gsadd [query]\nTab: toggle; Ctrl-A: select all; Enter: apply; Ctrl-C: cancel."),
@@ -434,15 +434,29 @@ pub fn start(
         }
         "fzcommits" => {
             let repo = require()?;
-            if query.is_empty() {
-                bail!("fzcommits requires a file");
+            if query.is_empty() && checkout {
+                bail!("--checkout requires a file");
             }
-            let path = normalize(&cwd.join(query))
-                .strip_prefix(&repo.root)?
-                .to_owned();
+            let path = if query.is_empty() {
+                None
+            } else {
+                Some(
+                    normalize(&cwd.join(&query))
+                        .strip_prefix(&repo.root)?
+                        .to_owned(),
+                )
+            };
             Screen::new(
-                Mode::History { path, checkout },
-                "File history".into(),
+                Mode::History {
+                    path,
+                    checkout,
+                    tip: None,
+                },
+                if query.is_empty() {
+                    "Commits".into()
+                } else {
+                    query
+                },
                 String::new(),
                 side,
             )
@@ -474,6 +488,7 @@ pub fn start(
     for command in globals.iter().copied() {
         match command {
             Command::Refresh | Command::Shortcuts | Command::Copy | Command::Layout => {}
+            Command::Breadcrumbs => screen.hide_breadcrumbs = true,
             Command::CycleLegend => screen.hide_legend = true,
             Command::Shrink => screen.selector = screen.selector.saturating_sub(5).max(15),
             Command::Grow => screen.selector = (screen.selector + 5).min(75),

@@ -3,6 +3,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
+    Breadcrumbs,
     Refresh,
     Shortcuts,
     CycleLegend,
@@ -21,6 +22,13 @@ pub struct Shortcut {
 }
 
 pub const GLOBAL: &[Shortcut] = &[
+    Shortcut {
+        command: Command::Breadcrumbs,
+        key: 'n',
+        flag: Some("--no-breadcrumbs"),
+        label: "breadcrumbs",
+        description: "Toggle the parent trail in nested views.",
+    },
     Shortcut {
         command: Command::Refresh,
         key: 'e',

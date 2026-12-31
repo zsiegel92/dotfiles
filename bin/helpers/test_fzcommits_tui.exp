@@ -1,0 +1,39 @@
+#!/usr/bin/env expect
+log_user 0
+set timeout 8
+set picker [file normalize [file join [file dirname [info script]] .. fzcommits]]
+set repo [exec mktemp -d]
+set env(TERM) xterm-256color
+set env(FZF_DEFAULT_OPTS) ""
+set stty_init "rows 40 columns 140"
+proc see {text} {
+    expect -exact $text {} timeout {error "missing $text"} eof {error "exited before $text"}
+    after 300
+}
+set failed [catch {
+    cd $repo
+    exec git init -q
+    exec touch "a file.txt"
+    exec git add .
+    exec git -c user.name=test -c user.email=test@example.org commit -qm first
+    spawn $picker
+    see "enter: commit changes"
+    send "\r"
+    see "file history"
+    send "\006"
+    see "ctrl-g: commit changes"
+    send "\007"
+    see "file history"
+    send "\033"
+    see "ctrl-g: commit changes"
+    send "\033"
+    see "file history"
+    send "\033"
+    see "enter: commit changes"
+    send "\033"
+    expect eof
+} reason]
+cd /
+file delete -force $repo
+if {$failed} {error $reason}
+puts "PASS fzcommits navigation"

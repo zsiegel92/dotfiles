@@ -77,8 +77,10 @@ Run these common commands from a Git repository.
 | `gtree` / `gtreec` | Print or copy the local Git branch tree. |
 | `restack-cmds --no-push` | Print descendant branches and commands to restack them. |
 | `fze` / `fze --ref main` | Explore the filesystem or a committed Git tree. |
-| `fzcommits path/to/file` | Browse a file's Git history and open snapshots or diffs. Ctrl-S toggles picker layout; Ctrl-R toggles diff style. |
+| `fzcommits [path/to/file]` | Browse a file's Git history and open snapshots or diffs. Ctrl-S toggles picker layout; Ctrl-R toggles diff style. |
 | `fzpr` / `fzgl` | Browse pull requests. `fzpr` detects GitHub and GitLab from origin and falls back to Stash. Override with `FZ_PR_PROVIDER`. |
+
+Run `fzcommits` without a path to search commits reachable from HEAD. Enter opens the selected commit against its first parent (an empty tree for the initial commit). From any change list, Ctrl-F follows the selected path back from the comparison’s right side or HEAD for local changes. Ctrl-G in file history opens the entire highlighted commit. Esc returns one layer after resetting any layout overrides. Ctrl-N toggles the nested trail. Use `--no-breadcrumbs` to start with it hidden.
 
 In the interactive pickers, the on-screen legend shows available shortcuts. In gscode, press Ctrl-L for the full shortcut guide.
 

@@ -544,6 +544,28 @@ def exercise(binary, root):
         picker.send(b"\x03")
         picker.close()
 
+    root_id = git("rev-list", "--max-parents=0", "HEAD")[:12]
+    with Picker(binary, root, "fzcommits", "--no-breadcrumbs") as picker:
+        picker.wait("enter: commit changes")
+        picker.send(root_id.encode() + b"\r")
+        picker.wait("ctrl-f: file history")
+        assert "Commits ›" not in str(picker.screen.display)
+        picker.send(b"\x0e")
+        picker.wait("Commits ›")
+        picker.send(b"base.txt\x06")
+        picker.wait("ctrl-g: commit changes")
+        picker.wait("+base")
+        picker.send(b"\x07")
+        picker.wait("ctrl-f: file history")
+        picker.send(b"\x1b")
+        picker.wait("ctrl-g: commit changes")
+        picker.send(b"\x1b")
+        picker.wait("ctrl-f: file history")
+        picker.send(b"\x1b")
+        picker.wait("enter: commit changes")
+        picker.send(b"\x03")
+        picker.close()
+
     with Picker(binary, root, "fzcommits", "base.txt") as picker:
         picker.wait("+base")
         picker.send(b"\x03")

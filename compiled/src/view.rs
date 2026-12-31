@@ -24,7 +24,7 @@ fn panels(area: Rect, screen: &Screen, status_visible: bool) -> Panels {
     let outer =
         Layout::vertical([Constraint::Min(1), Constraint::Length(footer_height)]).split(area);
     let body = outer[0];
-    if matches!(screen.mode, Mode::Pager { changeset: false }) {
+    if matches!(screen.mode, Mode::Pager) {
         return Panels {
             selector: Rect::default(),
             preview: body,
@@ -120,7 +120,7 @@ fn prompt(screen: &Screen) -> &'static str {
         Mode::Detach { .. } => "worktrees> ",
         Mode::PullRequests { .. } => "prs> ",
         Mode::Help => "shortcuts> ",
-        Mode::Pager { .. } => "files> ",
+        Mode::Pager => "files> ",
     }
 }
 
@@ -290,6 +290,14 @@ fn draw_selector(frame: &mut Frame, screen: &Screen, area: Rect) {
     }
     let block = panel(
         Line::from(vec![
+            Span::styled(
+                if screen.hide_breadcrumbs || area.width < 36 {
+                    String::new()
+                } else {
+                    screen.trail.clone()
+                },
+                theme::muted(),
+            ),
             Span::styled(format!("{} ", title(screen)), theme::accent()),
             Span::styled(
                 format!(" {}/{} ", screen.matches.len(), screen.entries.len()),

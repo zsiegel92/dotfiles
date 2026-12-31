@@ -148,6 +148,7 @@ parse_compare_range() {
 
     local side
     for side in "$compare_left" "$compare_right"; do
+        if [[ "$side" == "$compare_left" && "$side" == "$(git hash-object -t tree /dev/null)" ]]; then continue; fi
         if ! git rev-parse --verify --quiet "${side}^{commit}" >/dev/null; then
             echo "gscode: branch/ref not found: $side" >&2
             return 1
@@ -898,6 +899,7 @@ start_diff_style=
 fzf_query_parts=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --no-breadcrumbs) export FZ_HIDE_TRAIL=1 ;;
         -h|--help)
             usage
             exit 0
@@ -1180,7 +1182,8 @@ run_picker() {
         --ansi
         --delimiter=$'\x1f'
         --nth=2
-        --border
+        "${trail_args[@]}"
+        --bind 'ctrl-f:execute("$FZ_NAV" file {2})+transform-border-label("$FZ_NAV" label)'
         --wrap
         --prompt "$prompt"
         --header "$rendered_header"
@@ -1229,7 +1232,10 @@ run_picker() {
 }
 
 # Ctrl-W and Ctrl-T restart fzf while preserving both search queries. Keep the alternate screen open across those short-lived picker processes to avoid flashing back to the shell between them.
+source "$HELPERS/history_picker" "$HELPERS" "$GSCODE_LAYOUT_STATE"
+export FZ_LAYER="${FZ_LAYER:-Changes}" FZ_RIGHT="${compare_right:-HEAD}"
 restore_terminal_screen() {
+    rm -f "$GSCODE_LAYOUT_STATE.trail"
     tput rmcup > /dev/tty 2>/dev/null || true
     [ -n "${GSCODE_LAYOUT_STATE:-}" ] && rm -f "$GSCODE_LAYOUT_STATE"
     [ -n "${GSCODE_HEADER_STATE:-}" ] && rm -f "$GSCODE_HEADER_STATE"

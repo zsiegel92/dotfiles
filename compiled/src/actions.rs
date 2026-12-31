@@ -102,6 +102,7 @@ fn copy_current(screen: &Screen, repo: Option<&Repo>, cwd: &Path) -> Result<()> 
 
 pub enum Action {
     Stay,
+    ToggleBreadcrumbs,
     SetLegend(bool),
     Pop,
     Push(Box<Screen>),
@@ -129,6 +130,7 @@ pub fn handle(
     if let Some(command) = crate::shortcuts::keyboard(key) {
         use crate::shortcuts::Command;
         match command {
+            Command::Breadcrumbs => return Ok(Action::ToggleBreadcrumbs),
             Command::Refresh => return Ok(Action::Refresh),
             Command::Shortcuts => {
                 return Ok(if matches!(screen.mode, Mode::Help) {
@@ -153,10 +155,10 @@ pub fn handle(
         }
         return Ok(Action::Stay);
     }
-    if matches!(screen.mode, Mode::Pager { .. }) && (ch == 'q' || key.code == K::Esc) {
+    if matches!(screen.mode, Mode::Pager) && (ch == 'q' || key.code == K::Esc) {
         return Ok(Action::Pop);
     }
-    if matches!(screen.mode, Mode::Pager { changeset: false }) {
+    if matches!(screen.mode, Mode::Pager) {
         match key.code {
             K::Up | K::Char('k') => screen.scroll = screen.scroll.saturating_sub(1),
             K::Down | K::Char('j') => screen.scroll = screen.scroll.saturating_add(1),
@@ -258,6 +260,52 @@ pub fn handle(
         screen.toggle_picker_layout();
         return Ok(Action::Stay);
     }
+    if let Some(link) = screen.link().filter(|l| l.accepts(key)) {
+        use crate::screens::Link;
+        let Some(entry) = screen.current() else {
+            return Ok(Action::Stay);
+        };
+        let repo = require()?;
+        let mut child = match (link, &screen.mode, &entry.item) {
+            (Link::File, Mode::Changes { comparison, .. }, Item::Change(change)) => {
+                let tip = match comparison.right {
+                    Source::Commit(id) => Some(id),
+                    _ => None,
+                };
+                Screen::new(
+                    Mode::History {
+                        path: Some(change.path.clone()),
+                        tip,
+                        checkout: false,
+                    },
+                    change.path.display().to_string(),
+                    String::new(),
+                    false,
+                )
+            }
+            (Link::Commit | Link::EnterCommit, _, Item::Commit(id)) => {
+                let left = repo
+                    .parent(*id)?
+                    .map(Source::Commit)
+                    .unwrap_or(Source::Empty);
+                change_screen(
+                    Comparison {
+                        left: left.clone(),
+                        right: Source::Commit(*id),
+                    },
+                    left,
+                    true,
+                    id.to_string()[..12].into(),
+                    String::new(),
+                    false,
+                )
+            }
+            _ => bail!("Invalid navigation target"),
+        };
+        child.copy_layout_from(screen);
+        child.refresh(Some(repo))?;
+        return Ok(Action::Push(Box::new(child)));
+    }
     let current_entry = screen.current().cloned();
     let item = current_entry.as_ref().map(|e| e.item.clone());
     match &mut screen.mode {
@@ -299,24 +347,16 @@ pub fn handle(
                         screen.refilter(repo);
                         return Ok(Action::Stay);
                     }
-                    'o' | 'h' => {
+                    'o' => {
                         if let Some(entry) = current_entry.as_ref() {
                             let mut pager = Screen::new(
-                                Mode::Pager {
-                                    changeset: ch == 'h',
-                                },
+                                Mode::Pager,
                                 "Diff · q to return".into(),
                                 String::new(),
                                 true,
                             );
-                            if ch == 'h' {
-                                pager.entries = screen.entries.clone();
-                                pager.matches = screen.matches.clone();
-                                pager.cursor = screen.cursor;
-                            } else {
-                                pager.entries = vec![entry.clone()];
-                                pager.matches = vec![0];
-                            }
+                            pager.entries = vec![entry.clone()];
+                            pager.matches = vec![0];
                             return Ok(Action::Push(Box::new(pager)));
                         }
                     }
@@ -526,12 +566,12 @@ pub fn handle(
                 }
             }
         }
-        Mode::History { path, checkout } => {
+        Mode::History { path, checkout, .. } => {
             if ctrl && ch == 'r' {
                 screen.toggle_diff_style();
                 return Ok(Action::Stay);
             }
-            if let Some(Item::Commit(oid)) = item {
+            if let (Some(path), Some(Item::Commit(oid))) = (path, item) {
                 let repo = require()?;
                 if ctrl && ch == 'd' {
                     let left = repo
@@ -768,7 +808,7 @@ pub fn handle(
                 }
             }
         }
-        Mode::Pager { .. } => {}
+        Mode::Pager => {}
         Mode::Help => {
             if ch == 'q' && screen.title.starts_with("Diff") {
                 return Ok(Action::Pop);

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# The outer picker owns visibility state. Children only extend the trail.
+case "$1" in
+  toggle)
+    if [[ -s "$FZ_TRAIL_STATE" ]]; then : > "$FZ_TRAIL_STATE"; else echo hidden > "$FZ_TRAIL_STATE"; fi
+    exec "$0" label ;;
+  label)
+    [[ -s "$FZ_TRAIL_STATE" ]] || printf '%s' "$FZ_TRAIL"
+    ;;
+  file|commit)
+    export FZ_TRAIL="${FZ_PARENT:+$FZ_PARENT › }$FZ_LAYER › "
+    export FZ_PARENT="$FZ_LAYER"
+    dir=$(dirname "$0")/..
+    if [[ "$1" == file ]]; then
+      export FZ_HISTORY_TIP="${FZ_RIGHT:-HEAD}"
+      exec "$dir/fzcommits" -- "$2"
+    fi
+    [[ "$2" =~ ^[0-9a-f]{40,64}$ ]] || exit 1
+    parent=$(git rev-parse --verify --quiet "$2^1") || parent=$(git hash-object -t tree /dev/null) || exit
+    export FZ_LAYER="${2:0:12}"
+    exec "$dir/gscode" -c "$parent..$2"
+    ;;
+esac

@@ -22,6 +22,7 @@ for group in flow start-branch; do
   start gbscode "$group"
 done
 
+start fzcommits navigation
 status=0
 for index in "${!pids[@]}"; do
   if ! wait "${pids[index]}"; then
